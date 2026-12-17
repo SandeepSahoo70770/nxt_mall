@@ -2,25 +2,12 @@
 from getpass import getpass
 
 from pydantic import EmailStr, TypeAdapter, ValidationError
-from sqlalchemy import inspect, select, text
+from sqlalchemy import select
 
-from app.main import Base, SessionLocal, User, engine, password_hasher
-
-
-def ensure_user_schema() -> None:
-    Base.metadata.create_all(engine)
-    columns = {column["name"] for column in inspect(engine).get_columns("users")}
-    with engine.begin() as connection:
-        if "full_name" not in columns:
-            connection.execute(text("ALTER TABLE users ADD COLUMN full_name VARCHAR(120) NOT NULL DEFAULT ''"))
-        if "address" not in columns:
-            connection.execute(text("ALTER TABLE users ADD COLUMN address TEXT NULL"))
-        if "role" not in columns:
-            connection.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR(20) NOT NULL DEFAULT 'customer'"))
+from app.main import SessionLocal, User, password_hasher
 
 
 def main() -> None:
-    ensure_user_schema()
     try:
         email = str(TypeAdapter(EmailStr).validate_python(input("Admin email: ").strip())).lower()
     except ValidationError as exc:

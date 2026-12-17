@@ -1,6 +1,6 @@
 """Seed the store's category and hero content into MySQL."""
 from sqlalchemy import select
-from app.main import Base, Category, HeroSlide, SessionLocal, engine
+from app.main import Category, HeroSlide, SessionLocal
 
 CATEGORIES = [
     ("Fashion", "category-fashion.png"), ("Electronics", "category-electronics.png"),
@@ -14,7 +14,6 @@ SLIDES = [
 ]
 
 def seed() -> None:
-    Base.metadata.create_all(engine)
     with SessionLocal.begin() as db:
         categories = {}
         for name, image in CATEGORIES:

@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import brandMark from './assets/nxt-mark.png'
 import AuthPage from './AuthPage'
 import AdminApp from './admin/AdminApp'
+import { CheckoutPage, OrderConfirmationPage } from './CheckoutPage'
 import './App.css'
 
 type Product = {
@@ -57,6 +58,9 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
 function App() {
   if (window.location.pathname.startsWith('/admin')) return <AdminApp />
   if (window.location.pathname === '/auth') return <AuthPage />
+  if (window.location.pathname === '/checkout') return <CheckoutPage />
+  const confirmationMatch = window.location.pathname.match(/^\/order-confirmation\/(\d+)$/)
+  if (confirmationMatch) return <OrderConfirmationPage orderId={confirmationMatch[1]} />
   const [products, setProducts] = useState<Product[]>([])
   const [categories, setCategories] = useState<Category[]>([])
   const [heroSlides, setHeroSlides] = useState<HeroSlide[]>([])
@@ -304,7 +308,7 @@ function App() {
         </section>}
 
         <section className="trust-strip page-container" aria-label="Shopping benefits">
-          <div><Icon name="truck" size={30} /><span><strong>Free Shipping</strong><small>On orders over ₹999</small></span></div>
+          <div><Icon name="truck" size={30} /><span><strong>Free Shipping</strong><small>On orders ₹999 or more</small></span></div>
           <div><Icon name="shield" size={30} /><span><strong>Secure Payments</strong><small>100% protected checkout</small></span></div>
           <div><Icon name="return" size={30} /><span><strong>Easy Returns</strong><small>Hassle-free within 7 days</small></span></div>
           <div><Icon name="headset" size={30} /><span><strong>24/7 Support</strong><small>We’re here to help</small></span></div>
@@ -358,7 +362,7 @@ function App() {
         <div className="footer-bottom page-container"><span>© 2025 NxT Mall. All rights reserved.</span><span><a href="#footer">Privacy Policy</a><i /> <a href="#footer">Terms & Conditions</a></span></div>
       </footer>
 
-      {cartOpen && <div className="overlay" role="presentation" onClick={() => setCartOpen(false)}><aside className="cart-drawer" role="dialog" aria-modal="true" aria-label="Your shopping cart" onClick={(event) => event.stopPropagation()}><div className="drawer-heading"><div><span className="eyebrow">YOUR BAG</span><h2>Shopping Cart <small>({cartCount})</small></h2></div><button className="drawer-close" onClick={() => setCartOpen(false)} aria-label="Close cart"><Icon name="close" /></button></div>{cartCount === 0 ? <div className="cart-empty"><span className="empty-cart-icon"><Icon name="cart" size={28} /></span><strong>Your cart is empty</strong><p>Find something lovely for your everyday.</p><button className="drawer-shop" onClick={() => { setCartOpen(false); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }}>Continue Shopping <Icon name="arrow" size={16} /></button></div> : <div className="cart-filled">{cart.map(({ product, quantity }) => <div className="cart-feedback" key={product.id}><span>{product.name} × {quantity}</span><strong>{formatINR(product.price * quantity)}</strong><button onClick={() => void removeFromCart(product.id)} aria-label={`Remove ${product.name} from cart`}>Remove</button></div>)}<div className="cart-total"><span>Subtotal</span><strong>{formatINR(cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0))}</strong></div><button className="drawer-shop" onClick={() => setCartOpen(false)}>Continue Shopping <Icon name="arrow" size={16} /></button></div>}<div className="drawer-note"><Icon name="shield" size={16} /> Secure checkout with trusted payment methods</div></aside></div>}
+      {cartOpen && <div className="overlay" role="presentation" onClick={() => setCartOpen(false)}><aside className="cart-drawer" role="dialog" aria-modal="true" aria-label="Your shopping cart" onClick={(event) => event.stopPropagation()}><div className="drawer-heading"><div><span className="eyebrow">YOUR BAG</span><h2>Shopping Cart <small>({cartCount})</small></h2></div><button className="drawer-close" onClick={() => setCartOpen(false)} aria-label="Close cart"><Icon name="close" /></button></div>{cartCount === 0 ? <div className="cart-empty"><span className="empty-cart-icon"><Icon name="cart" size={28} /></span><strong>Your cart is empty</strong><p>Find something lovely for your everyday.</p><button className="drawer-shop" onClick={() => { setCartOpen(false); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }}>Continue Shopping <Icon name="arrow" size={16} /></button></div> : <div className="cart-filled">{cart.map(({ product, quantity }) => <div className="cart-feedback" key={product.id}><span>{product.name} × {quantity}</span><strong>{formatINR(product.price * quantity)}</strong><button onClick={() => void removeFromCart(product.id)} aria-label={`Remove ${product.name} from cart`}>Remove</button></div>)}<div className="cart-total"><span>Subtotal</span><strong>{formatINR(cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0))}</strong></div><a className="drawer-shop" href="/checkout">Proceed to checkout <Icon name="arrow" size={16} /></a><button className="cart-continue" onClick={() => setCartOpen(false)}>Continue Shopping</button></div>}<div className="drawer-note"><Icon name="shield" size={16} /> Secure checkout with trusted payment methods</div></aside></div>}
     </div>
   )
 }

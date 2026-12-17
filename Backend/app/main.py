@@ -1,6 +1,6 @@
 """NxT Mall API. Persistent commerce data is stored in MySQL."""
-from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import logging
 import os
 import secrets
@@ -11,14 +11,14 @@ from uuid import uuid4
 from dotenv import load_dotenv
 import jwt
 from pwdlib import PasswordHash
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, create_engine, func, inspect, select, text
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, create_engine, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload, sessionmaker
 
 
 load_dotenv()
@@ -118,11 +118,45 @@ class User(Base):
 
 class Order(Base):
     __tablename__ = "orders"
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_orders_idempotency_key"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
     total: Mapped[float] = mapped_column(Numeric(12, 2), default=0)
+    subtotal: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    discount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    shipping_fee: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    coupon_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    customer_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    customer_email: Mapped[str | None] = mapped_column(String(254), nullable=True)
+    customer_phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    delivery_address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    delivery_city: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    delivery_state: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    delivery_pincode: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+    items: Mapped[list["OrderItem"]] = relationship(back_populates="order", cascade="all, delete-orphan", passive_deletes=True, order_by="OrderItem.id")
+
+
+class OrderItem(Base):
+    __tablename__ = "order_items"
+    __table_args__ = (
+        UniqueConstraint("order_id", "product_id", name="uq_order_items_order_product"),
+        CheckConstraint("quantity > 0", name="ck_order_items_quantity_positive"),
+        CheckConstraint("unit_price >= 0", name="ck_order_items_unit_price_nonnegative"),
+        CheckConstraint("subtotal >= 0", name="ck_order_items_subtotal_nonnegative"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"))
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="RESTRICT"))
+    product_name: Mapped[str] = mapped_column(String(180))
+    product_image: Mapped[str] = mapped_column(String(500))
+    quantity: Mapped[int] = mapped_column(Integer)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    subtotal: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    order: Mapped[Order] = relationship(back_populates="items")
+    product: Mapped[Product] = relationship()
 
 
 class Coupon(Base):
@@ -147,22 +181,7 @@ def get_db() -> Generator[Session, None, None]:
         yield db
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    Base.metadata.create_all(engine)
-    # create_all creates new columns on fresh databases but does not alter existing tables.
-    user_columns = {column["name"] for column in inspect(engine).get_columns("users")}
-    with engine.begin() as connection:
-        if "full_name" not in user_columns:
-            connection.execute(text("ALTER TABLE users ADD COLUMN full_name VARCHAR(120) NOT NULL DEFAULT ''"))
-        if "address" not in user_columns:
-            connection.execute(text("ALTER TABLE users ADD COLUMN address TEXT NULL"))
-        if "role" not in user_columns:
-            connection.execute(text("ALTER TABLE users ADD COLUMN role VARCHAR(20) NOT NULL DEFAULT 'customer'"))
-    yield
-
-
-app = FastAPI(title="NxT Mall API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="NxT Mall API", version="1.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","), allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 UPLOAD_ROOT = Path(__file__).resolve().parents[1] / "uploads"
 PRODUCT_UPLOAD_DIR = UPLOAD_ROOT / "products"
@@ -255,6 +274,35 @@ class CartRequest(BaseModel):
     quantity: int = Field(default=1, ge=1, le=99)
 
 
+class OrderItemRequest(BaseModel):
+    product_id: int = Field(gt=0, strict=True)
+    quantity: int = Field(ge=1, le=99, strict=True)
+
+
+class OrderCreateRequest(BaseModel):
+    items: list[OrderItemRequest] = Field(min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def unique_products(self):
+        product_ids = [item.product_id for item in self.items]
+        if len(product_ids) != len(set(product_ids)):
+            raise ValueError("Each product may appear only once in an order")
+        return self
+
+
+class CheckoutRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    customer_name: str = Field(min_length=2, max_length=120)
+    email: EmailStr = Field(max_length=254)
+    phone: str = Field(pattern=r"^[6-9][0-9]{9}$")
+    address: str = Field(min_length=5, max_length=1000)
+    city: str = Field(min_length=2, max_length=100)
+    state: str = Field(min_length=2, max_length=100)
+    pincode: str = Field(pattern=r"^[0-9]{6}$")
+    coupon_code: str | None = Field(default=None, max_length=64)
+
+
 class SubscribeRequest(BaseModel):
     email: EmailStr
 
@@ -270,6 +318,39 @@ class AdminProductInput(BaseModel):
     stock: int = Field(ge=0)
     discount: str | None = Field(default=None, max_length=16)
     active: bool = True
+
+
+def order_json(order: Order, customer: str = "") -> dict:
+    return {
+        "id": order.id,
+        "customer": customer,
+        "status": order.status,
+        "total": float(order.total),
+        "subtotal": float(order.subtotal or 0),
+        "discount": float(order.discount or 0),
+        "shipping_fee": float(order.shipping_fee or 0),
+        "coupon_code": order.coupon_code,
+        "customer_name": order.customer_name,
+        "customer_email": order.customer_email,
+        "customer_phone": order.customer_phone,
+        "delivery_address": order.delivery_address,
+        "delivery_city": order.delivery_city,
+        "delivery_state": order.delivery_state,
+        "delivery_pincode": order.delivery_pincode,
+        "created_at": order.created_at.isoformat() if order.created_at else None,
+        "items": [
+            {
+                "id": item.id,
+                "product_id": item.product_id,
+                "product_name": item.product_name,
+                "product_image": item.product_image,
+                "quantity": item.quantity,
+                "unit_price": float(item.unit_price),
+                "subtotal": float(item.subtotal),
+            }
+            for item in order.items
+        ],
+    }
 
 
 class AdminCategoryInput(BaseModel):
@@ -299,6 +380,87 @@ def product_json(product: Product) -> dict:
     return {"id": product.id, "name": product.name, "category": product.category.name, "description": product.description, "price": float(product.price), "oldPrice": float(product.old_price), "rating": product.rating, "reviews": product.reviews, "discount": product.discount, "image": images[0], "images": images, "stock": product.stock}
 
 
+FREE_SHIPPING_THRESHOLD = Decimal("999.00")
+STANDARD_SHIPPING_FEE = Decimal("49.00")
+
+
+def checkout_quote(db: Session, session_key: str, coupon_code: str | None, *, lock: bool = False) -> dict:
+    cart_query = select(CartItem).where(CartItem.session_key == session_key).order_by(CartItem.product_id)
+    if lock:
+        cart_query = cart_query.with_for_update()
+    cart_items = db.scalars(cart_query).all()
+    if not cart_items:
+        raise HTTPException(409, "Your cart is empty")
+
+    quantities = {item.product_id: item.quantity for item in cart_items}
+    product_query = (
+        select(Product)
+        .options(selectinload(Product.gallery))
+        .where(Product.id.in_(quantities))
+        .order_by(Product.id)
+    )
+    if lock:
+        product_query = product_query.with_for_update()
+    products = {product.id: product for product in db.scalars(product_query).all()}
+    missing = set(quantities) - products.keys()
+    if missing:
+        raise HTTPException(409, "Your cart contains a product that is no longer available")
+
+    lines = []
+    subtotal = Decimal("0.00")
+    for product_id, quantity in quantities.items():
+        product = products[product_id]
+        if not product.active:
+            raise HTTPException(409, f"{product.name} is unavailable")
+        if quantity < 1 or product.stock < quantity:
+            raise HTTPException(409, f"Not enough stock for {product.name}")
+        unit_price = Decimal(product.price)
+        if unit_price < 0:
+            raise HTTPException(409, f"Invalid price for {product.name}")
+        line_subtotal = (unit_price * quantity).quantize(Decimal("0.01"))
+        subtotal += line_subtotal
+        images = product.gallery
+        lines.append({
+            "product": product,
+            "quantity": quantity,
+            "unit_price": unit_price,
+            "subtotal": line_subtotal,
+            "product_image": images[0].image if images else product.image,
+        })
+
+    coupon = None
+    discount = Decimal("0.00")
+    normalized_code = coupon_code.strip().upper() if coupon_code and coupon_code.strip() else None
+    if normalized_code:
+        coupon = db.scalar(select(Coupon).where(Coupon.code == normalized_code).with_for_update() if lock else select(Coupon).where(Coupon.code == normalized_code))
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        if not coupon or not coupon.active or (coupon.expires_at and coupon.expires_at <= now):
+            raise HTTPException(422, "This coupon is invalid or expired")
+        value = Decimal(coupon.discount_value)
+        discount = subtotal * value / Decimal("100") if coupon.discount_type == "percent" else value
+        discount = min(discount, subtotal).quantize(Decimal("0.01"))
+
+    shipping_fee = Decimal("0.00") if subtotal >= FREE_SHIPPING_THRESHOLD else STANDARD_SHIPPING_FEE
+    total = (subtotal - discount + shipping_fee).quantize(Decimal("0.01"))
+    return {
+        "cart_items": cart_items,
+        "lines": lines,
+        "subtotal": subtotal.quantize(Decimal("0.01")),
+        "discount": discount,
+        "shipping_fee": shipping_fee,
+        "total": total,
+        "coupon_code": normalized_code if coupon else None,
+        "items": [{
+            "product_id": line["product"].id,
+            "product_name": line["product"].name,
+            "product_image": line["product_image"],
+            "quantity": line["quantity"],
+            "unit_price": float(line["unit_price"]),
+            "subtotal": float(line["subtotal"]),
+        } for line in lines],
+    }
+
+
 @app.get("/", tags=["health"])
 def health():
     return {"service": "NxT Mall API", "status": "ok", "docs": "/docs"}
@@ -308,6 +470,91 @@ def health():
 def db_health(db: Session = Depends(get_db)):
     db.execute(select(1))
     return {"status": "ok", "database": "mysql"}
+
+
+@app.get("/api/checkout/quote")
+def get_checkout_quote(
+    session_key: str = Query(min_length=8, max_length=80),
+    coupon_code: str | None = Query(default=None, max_length=64),
+    _: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    quote = checkout_quote(db, session_key, coupon_code)
+    return {key: value for key, value in quote.items() if key in {"items", "subtotal", "discount", "shipping_fee", "total", "coupon_code"}}
+
+
+@app.post("/api/checkout", status_code=201)
+def checkout(
+    payload: CheckoutRequest,
+    session_key: str = Query(min_length=8, max_length=80),
+    idempotency_key: str = Header(alias="Idempotency-Key", min_length=16, max_length=80, pattern=r"^[A-Za-z0-9._:-]+$"),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    existing = db.scalar(
+        select(Order).options(selectinload(Order.items)).where(Order.idempotency_key == idempotency_key)
+    )
+    if existing:
+        if existing.user_id != user.id:
+            raise HTTPException(409, "This checkout request key has already been used")
+        return order_json(existing, existing.customer_email or user.email)
+
+    try:
+        quote = checkout_quote(db, session_key, payload.coupon_code, lock=True)
+        order = Order(
+            user_id=user.id,
+            status="pending",
+            subtotal=quote["subtotal"],
+            discount=quote["discount"],
+            shipping_fee=quote["shipping_fee"],
+            total=quote["total"],
+            coupon_code=quote["coupon_code"],
+            customer_name=payload.customer_name,
+            customer_email=str(payload.email),
+            customer_phone=payload.phone,
+            delivery_address=payload.address,
+            delivery_city=payload.city,
+            delivery_state=payload.state,
+            delivery_pincode=payload.pincode,
+            idempotency_key=idempotency_key,
+        )
+        db.add(order)
+        db.flush()
+        for line in quote["lines"]:
+            product = line["product"]
+            product.stock -= line["quantity"]
+            order.items.append(OrderItem(
+                product_id=product.id,
+                product_name=product.name,
+                product_image=line["product_image"],
+                quantity=line["quantity"],
+                unit_price=line["unit_price"],
+                subtotal=line["subtotal"],
+            ))
+        for cart_item in quote["cart_items"]:
+            db.delete(cart_item)
+        db.commit()
+        db.refresh(order)
+        return order_json(order, str(payload.email))
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(Order).options(selectinload(Order.items)).where(Order.idempotency_key == idempotency_key)
+        )
+        if existing and existing.user_id == user.id:
+            return order_json(existing, existing.customer_email or user.email)
+        raise HTTPException(409, "Checkout could not be completed because the cart changed. Refresh and try again")
+    except HTTPException:
+        db.rollback()
+        existing = db.scalar(
+            select(Order).options(selectinload(Order.items)).where(Order.idempotency_key == idempotency_key)
+        )
+        if existing and existing.user_id == user.id:
+            return order_json(existing, existing.customer_email or user.email)
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
 
 @app.get("/api/categories")
@@ -342,6 +589,82 @@ def get_product(product_id: int, db: Session = Depends(get_db)):
 @app.get("/api/hero-slides")
 def list_hero_slides(db: Session = Depends(get_db)):
     return [{"eyebrow": h.eyebrow, "lineOne": h.line_one, "lineTwo": h.line_two, "highlight": h.highlight, "description": h.description, "image": h.image, "alt": h.alt} for h in db.scalars(select(HeroSlide).order_by(HeroSlide.sort_order))]
+
+
+@app.post("/api/orders", status_code=201)
+def create_order(payload: OrderCreateRequest, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    requested = {item.product_id: item.quantity for item in payload.items}
+    try:
+        products = db.scalars(
+            select(Product)
+            .options(selectinload(Product.gallery))
+            .where(Product.id.in_(requested))
+            .order_by(Product.id)
+            .with_for_update()
+        ).all()
+        by_id = {product.id: product for product in products}
+        missing = set(requested) - by_id.keys()
+        if missing:
+            raise HTTPException(404, "One or more products could not be found")
+
+        total = Decimal("0.00")
+        lines: list[tuple[Product, int, Decimal, Decimal, str]] = []
+        for product_id, quantity in requested.items():
+            product = by_id[product_id]
+            if not product.active:
+                raise HTTPException(409, f"{product.name} is unavailable")
+            if product.stock < quantity:
+                raise HTTPException(409, f"Not enough stock for {product.name}")
+            unit_price = Decimal(product.price)
+            if unit_price < 0:
+                raise HTTPException(409, f"Invalid price for {product.name}")
+            subtotal = (unit_price * quantity).quantize(Decimal("0.01"))
+            image = product.gallery[0].image if product.gallery else product.image
+            lines.append((product, quantity, unit_price, subtotal, image))
+            total += subtotal
+
+        order = Order(user_id=user.id, status="pending", total=total, subtotal=total)
+        db.add(order)
+        db.flush()
+        for product, quantity, unit_price, subtotal, image in lines:
+            product.stock -= quantity
+            order.items.append(OrderItem(
+                product_id=product.id,
+                product_name=product.name,
+                product_image=image,
+                quantity=quantity,
+                unit_price=unit_price,
+                subtotal=subtotal,
+            ))
+        db.commit()
+        db.refresh(order)
+        return order_json(order, user.email)
+    except Exception:
+        db.rollback()
+        raise
+
+
+@app.get("/api/orders")
+def customer_orders(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    orders = db.scalars(
+        select(Order)
+        .options(selectinload(Order.items))
+        .where(Order.user_id == user.id)
+        .order_by(Order.created_at.desc(), Order.id.desc())
+    ).all()
+    return [order_json(order, user.email) for order in orders]
+
+
+@app.get("/api/orders/{order_id}")
+def customer_order_detail(order_id: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    order = db.scalar(
+        select(Order)
+        .options(selectinload(Order.items))
+        .where(Order.id == order_id, Order.user_id == user.id)
+    )
+    if not order:
+        raise HTTPException(404, "Order not found")
+    return order_json(order, user.email)
 
 
 @app.get("/api/cart")
@@ -517,7 +840,11 @@ def admin_delete_product(product_id: int, _: User = Depends(require_admin), db: 
     if not product:
         raise HTTPException(404, "Product not found")
     db.delete(product)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "This product is referenced by order history and cannot be deleted. Hide it from the storefront instead.") from exc
 
 
 @app.get("/api/admin/categories")
@@ -575,13 +902,42 @@ def admin_orders(_: User = Depends(require_admin), db: Session = Depends(get_db)
     return [{"id": o.id, "customer": db.get(User, o.user_id).email if o.user_id and db.get(User, o.user_id) else "", "status": o.status, "total": float(o.total), "created_at": o.created_at.isoformat() if o.created_at else None} for o in db.scalars(select(Order).order_by(Order.id.desc())).all()]
 
 
-@app.patch("/api/admin/orders/{order_id}/status")
-def admin_update_order_status(order_id: int, status: str = Query(pattern="^(pending|processing|shipped|delivered|cancelled)$"), _: User = Depends(require_admin), db: Session = Depends(get_db)):
-    order = db.get(Order, order_id)
+@app.get("/api/admin/orders/{order_id}")
+def admin_order_detail(order_id: int, _: User = Depends(require_admin), db: Session = Depends(get_db)):
+    order = db.scalar(select(Order).options(selectinload(Order.items)).where(Order.id == order_id))
     if not order:
         raise HTTPException(404, "Order not found")
-    order.status = status
-    db.commit()
+    customer = db.get(User, order.user_id) if order.user_id else None
+    return order_json(order, customer.email if customer else "")
+
+
+@app.patch("/api/admin/orders/{order_id}/status")
+def admin_update_order_status(order_id: int, status: str = Query(pattern="^(pending|processing|shipped|delivered|cancelled)$"), _: User = Depends(require_admin), db: Session = Depends(get_db)):
+    order = db.scalar(select(Order).options(selectinload(Order.items)).where(Order.id == order_id).with_for_update())
+    if not order:
+        raise HTTPException(404, "Order not found")
+    if order.status == status:
+        return {"id": order.id, "status": order.status}
+    try:
+        if order.status == "cancelled" or status == "cancelled":
+            product_ids = [item.product_id for item in order.items]
+            products = db.scalars(select(Product).where(Product.id.in_(product_ids)).order_by(Product.id).with_for_update()).all() if product_ids else []
+            by_id = {product.id: product for product in products}
+            if status == "cancelled":
+                for item in order.items:
+                    by_id[item.product_id].stock += item.quantity
+            else:
+                for item in order.items:
+                    product = by_id[item.product_id]
+                    if product.stock < item.quantity:
+                        raise HTTPException(409, f"Not enough stock to reopen order for {product.name}")
+                for item in order.items:
+                    by_id[item.product_id].stock -= item.quantity
+        order.status = status
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {"id": order.id, "status": order.status}
 
 
