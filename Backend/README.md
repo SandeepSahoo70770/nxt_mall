@@ -30,12 +30,14 @@ FastAPI backend backed by MySQL. Products, categories, hero slides, cart items, 
 - `GET /api/cart?session_key=...`; `POST /api/cart?session_key=...`; `DELETE /api/cart/{product_id}?session_key=...`
 - `GET /api/wishlist?session_key=...`; `PUT /api/wishlist/{product_id}?session_key=...`
 - `POST /api/newsletter`
+- `GET /api/account/profile`, `PUT /api/account/profile`, and `PUT /api/account/password` (JWT required; self-only profile and verified-current-password updates)
+- `GET|POST /api/account/addresses` and `PUT|DELETE /api/account/addresses/{address_id}` (JWT required; self-only saved delivery addresses)
 - `POST /api/orders` (JWT required; prices and images come from the catalog, totals are server-calculated, and stock is reserved transactionally)
 - `GET /api/checkout/quote?session_key=...&coupon_code=...` (JWT required; server-calculated checkout summary)
 - `POST /api/checkout?session_key=...` (JWT required; send delivery details and an `Idempotency-Key` header)
-- `GET /api/orders` and `GET /api/orders/{order_id}` (JWT required; customer-scoped order history)
+- `GET /api/orders?page=1&page_size=10` and `GET /api/orders/{order_id}` (JWT required; customer-scoped paginated history and detail)
 - `GET /api/admin/orders/{order_id}` (admin JWT required; complete order item details)
 
 The schema is managed with Alembic; app startup, the seed script, and admin creation command do not create or alter tables. Order items retain product name, image, unit price, quantity, and subtotal snapshots. Checkout saves delivery details, calculates discounts and shipping from database values, reserves stock, and clears the cart in one transaction. Shipping is free at an item subtotal of ₹999 or more; otherwise it is ₹49. Active, unexpired coupons use the database coupon settings. Repeating the same idempotency key returns the original order. No payment gateway is connected. Stock is decremented when an order is created and restored on cancellation; reopening a cancelled order reserves stock again if available. Product deletion is restricted while referenced by order history; deactivate products instead. The order-items downgrade refuses to drop a populated table. Cart and wishlist are stored under a browser session key and are not linked to customer accounts. Never commit production credentials.
 
-The checkout migration adds nullable columns so historical orders remain unchanged. Take a fresh backup and review pending revisions before `uv run alembic upgrade head`.
+Checkout, payment-status, and delivery columns are nullable for legacy orders; no card or payment credentials are stored. Checkout orders begin with payment status `unpaid` until a payment integration records a later state. Customer phone and address-book schema is added by the `20261218_0005` migration; the legacy `users.address` field is preserved. Take a fresh backup and review pending revisions before `uv run alembic upgrade head`.

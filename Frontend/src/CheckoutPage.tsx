@@ -8,6 +8,7 @@ type CartLine = { product: { id: number; name: string; image: string; price: num
 type Quote = { items: Array<{ product_id: number; product_name: string; product_image: string; quantity: number; unit_price: number; subtotal: number }>; subtotal: number; discount: number; shipping_fee: number; total: number; coupon_code: string | null }
 type Order = Quote & { id: number; status: string; created_at: string | null; customer_name: string; customer_email: string; customer_phone: string; delivery_address: string; delivery_city: string; delivery_state: string; delivery_pincode: string }
 type FormValues = { customer_name: string; email: string; phone: string; address: string; city: string; state: string; pincode: string }
+type SavedAddress = { id: number; label: string; address: string; city: string; state: string; pincode: string; is_default: boolean }
 
 const currency = (value: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 2 }).format(value)
 const getSessionKey = () => {
@@ -28,8 +29,10 @@ export function CheckoutPage() {
   const token = localStorage.getItem('nxtmall_access_token') || ''
   const sessionKey = useMemo(getSessionKey, [])
   const [cart, setCart] = useState<CartLine[]>([])
+  const [savedAddresses, setSavedAddresses] = useState<SavedAddress[]>([])
   const [quote, setQuote] = useState<Quote | null>(null)
   const [form, setForm] = useState<FormValues>({ customer_name: '', email: '', phone: '', address: '', city: '', state: '', pincode: '' })
+  const [selectedAddressId, setSelectedAddressId] = useState<number | null>(null)
   const [coupon, setCoupon] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -40,11 +43,15 @@ export function CheckoutPage() {
     let active = true
     void Promise.all([
       request<{ items: CartLine[] }>(`/api/cart?session_key=${encodeURIComponent(sessionKey)}`, token),
-      request<{ full_name?: string | null; email: string; address?: string | null }>('/api/auth/me', token),
-    ]).then(async ([cartResult, user]) => {
+      request<{ full_name?: string | null; email: string; address?: string | null; phone?: string | null }>('/api/account/profile', token),
+      request<SavedAddress[]>('/api/account/addresses', token),
+    ]).then(async ([cartResult, user, addresses]) => {
       if (!active) return
       setCart(cartResult.items)
-      setForm(current => ({ ...current, customer_name: user.full_name || '', email: user.email, address: user.address || '' }))
+      setSavedAddresses(addresses)
+      const preferred = addresses.find(address => address.is_default) || addresses[0]
+      setSelectedAddressId(preferred?.id || null)
+      setForm(current => ({ ...current, customer_name: user.full_name || '', email: user.email, phone: user.phone || '', address: preferred?.address || user.address || '', city: preferred?.city || '', state: preferred?.state || '', pincode: preferred?.pincode || '' }))
       if (cartResult.items.length) {
         const result = await request<Quote>(`/api/checkout/quote?session_key=${encodeURIComponent(sessionKey)}`, token)
         if (active) setQuote(result)
@@ -64,6 +71,17 @@ export function CheckoutPage() {
     } catch (value) { setError(value instanceof Error ? value.message : 'Coupon could not be applied.') }
   }
 
+  const selectSavedAddress = (id: number | null) => {
+    setSelectedAddressId(id)
+    const saved = savedAddresses.find(address => address.id === id)
+    if (saved) setForm(current => ({ ...current, address: saved.address, city: saved.city, state: saved.state, pincode: saved.pincode }))
+  }
+
+  const updateDelivery = (field: 'address' | 'city' | 'state' | 'pincode', value: string) => {
+    setSelectedAddressId(null)
+    setForm(current => ({ ...current, [field]: value }))
+  }
+
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!quote || !token) return
@@ -76,7 +94,7 @@ export function CheckoutPage() {
       const order = await request<Order>(`/api/checkout?session_key=${encodeURIComponent(sessionKey)}`, token, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
-        body: JSON.stringify({ ...form, coupon_code: coupon.trim() || null }),
+        body: JSON.stringify({ ...form, address_id: selectedAddressId, coupon_code: coupon.trim() || null }),
       })
       sessionStorage.removeItem(keyName)
       window.location.assign(`/order-confirmation/${order.id}`)
@@ -94,13 +112,14 @@ export function CheckoutPage() {
       <section className="checkout-card checkout-form-card">
         <h2>Delivery details</h2>
         <div className="checkout-fields">
+          {savedAddresses.length > 0 && <label className="checkout-wide">Use a saved address<select value={selectedAddressId ?? ''} onChange={event => selectSavedAddress(event.target.value ? Number(event.target.value) : null)}><option value="">Enter a different address</option>{savedAddresses.map(address => <option value={address.id} key={address.id}>{address.label} — {address.city}, {address.state}</option>)}</select></label>}
           <label>Full name<input required minLength={2} maxLength={120} autoComplete="name" value={form.customer_name} onChange={event => setForm({ ...form, customer_name: event.target.value })}/></label>
           <label>Email address<input required type="email" maxLength={254} autoComplete="email" value={form.email} onChange={event => setForm({ ...form, email: event.target.value })}/></label>
           <label>Phone number<input required type="tel" inputMode="numeric" pattern="[6-9][0-9]{9}" maxLength={10} autoComplete="tel-national" placeholder="10-digit Indian mobile number" value={form.phone} onChange={event => setForm({ ...form, phone: event.target.value.replace(/\D/g, '').slice(0, 10) })}/></label>
-          <label className="checkout-wide">Delivery address<textarea required minLength={5} maxLength={1000} autoComplete="street-address" rows={3} value={form.address} onChange={event => setForm({ ...form, address: event.target.value })}/></label>
-          <label>City<input required minLength={2} maxLength={100} autoComplete="address-level2" value={form.city} onChange={event => setForm({ ...form, city: event.target.value })}/></label>
-          <label>State<input required minLength={2} maxLength={100} autoComplete="address-level1" value={form.state} onChange={event => setForm({ ...form, state: event.target.value })}/></label>
-          <label>PIN code<input required inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="postal-code" value={form.pincode} onChange={event => setForm({ ...form, pincode: event.target.value.replace(/\D/g, '').slice(0, 6) })}/></label>
+          <label className="checkout-wide">Delivery address<textarea required minLength={5} maxLength={1000} autoComplete="street-address" rows={3} value={form.address} onChange={event => updateDelivery('address', event.target.value)}/></label>
+          <label>City<input required minLength={2} maxLength={100} autoComplete="address-level2" value={form.city} onChange={event => updateDelivery('city', event.target.value)}/></label>
+          <label>State<input required minLength={2} maxLength={100} autoComplete="address-level1" value={form.state} onChange={event => updateDelivery('state', event.target.value)}/></label>
+          <label>PIN code<input required inputMode="numeric" pattern="[0-9]{6}" maxLength={6} autoComplete="postal-code" value={form.pincode} onChange={event => updateDelivery('pincode', event.target.value.replace(/\D/g, '').slice(0, 6))}/></label>
         </div>
       </section>
       <aside className="checkout-card checkout-summary">

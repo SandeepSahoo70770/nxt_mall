@@ -4,6 +4,8 @@ import brandMark from './assets/nxt-mark.png'
 import AuthPage from './AuthPage'
 import AdminApp from './admin/AdminApp'
 import { CheckoutPage, OrderConfirmationPage } from './CheckoutPage'
+import { CustomerOrderDetailsPage, MyOrdersPage } from './OrderPages'
+import AccountPage from './AccountPage'
 import './App.css'
 
 type Product = {
@@ -59,6 +61,10 @@ function App() {
   if (window.location.pathname.startsWith('/admin')) return <AdminApp />
   if (window.location.pathname === '/auth') return <AuthPage />
   if (window.location.pathname === '/checkout') return <CheckoutPage />
+  if (window.location.pathname === '/my-orders') return <MyOrdersPage />
+  if (window.location.pathname === '/account') return <AccountPage />
+  const orderDetailsMatch = window.location.pathname.match(/^\/orders\/(\d+)$/)
+  if (orderDetailsMatch) return <CustomerOrderDetailsPage orderId={orderDetailsMatch[1]} />
   const confirmationMatch = window.location.pathname.match(/^\/order-confirmation\/(\d+)$/)
   if (confirmationMatch) return <OrderConfirmationPage orderId={confirmationMatch[1]} />
   const [products, setProducts] = useState<Product[]>([])
@@ -273,7 +279,7 @@ function App() {
           </form>
           <div className="header-actions">
             {currentUser
-              ? <div className="account-menu-wrap"><button className="header-action account-action account-icon-button" aria-label="Open account menu" aria-expanded={profileOpen} title="Account" onClick={() => setProfileOpen((open) => !open)}><Icon name="user" /></button>{profileOpen && <div className="account-popover"><strong>{currentUser.full_name || 'NxT Mall account'}</strong><span>{currentUser.email}</span>{currentUser.address && <small>{currentUser.address}</small>}<button onClick={logout}>Log out</button></div>}</div>
+              ? <div className="account-menu-wrap"><button className="header-action account-action account-icon-button" aria-label="Open account menu" aria-expanded={profileOpen} title="Account" onClick={() => setProfileOpen((open) => !open)}><Icon name="user" /></button>{profileOpen && <div className="account-popover"><strong>{currentUser.full_name || 'NxT Mall account'}</strong><span>{currentUser.email}</span>{currentUser.address && <small>{currentUser.address}</small>}<a href="/account">Profile & settings</a><a href="/my-orders">My Orders</a><button onClick={logout}>Log out</button></div>}</div>
               : <a className="header-action account-action" href="/auth"><Icon name="user" /><span>Login / Register</span></a>}
             <button className="header-action" onClick={() => { setWishlistView(true); setShowAllProducts(true); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }} aria-label={`Wishlist, ${wishlist.size} saved items`}><span className="action-icon"><Icon name="heart" /><i>{wishlist.size}</i></span><span>Wishlist</span></button>
             <button className="header-action" onClick={() => setCartOpen(true)} aria-label={`Cart, ${cartCount} items`}><span className="action-icon"><Icon name="cart" /><i>{cartCount}</i></span><span>Cart</span></button>

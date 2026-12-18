@@ -111,9 +111,24 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(254), unique=True, index=True)
     full_name: Mapped[str | None] = mapped_column(String(120), default="", nullable=True)
     address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     role: Mapped[str] = mapped_column(String(20), default="customer", server_default="customer", nullable=False, index=True)
+    addresses: Mapped[list["CustomerAddress"]] = relationship(back_populates="user", cascade="all, delete-orphan", passive_deletes=True)
+
+
+class CustomerAddress(Base):
+    __tablename__ = "customer_addresses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    label: Mapped[str] = mapped_column(String(40))
+    address: Mapped[str] = mapped_column(Text)
+    city: Mapped[str] = mapped_column(String(100))
+    state: Mapped[str] = mapped_column(String(100))
+    pincode: Mapped[str] = mapped_column(String(10))
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    user: Mapped[User] = relationship(back_populates="addresses")
 
 
 class Order(Base):
@@ -127,6 +142,8 @@ class Order(Base):
     discount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     shipping_fee: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
     coupon_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payment_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    payment_method: Mapped[str | None] = mapped_column(String(40), nullable=True)
     customer_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
     customer_email: Mapped[str | None] = mapped_column(String(254), nullable=True)
     customer_phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
@@ -266,7 +283,123 @@ def admin_current_user(user: User = Depends(require_admin)):
 
 @app.get("/api/auth/me", tags=["authentication"])
 def current_user(user: User = Depends(require_user)):
-    return {"id": user.id, "email": user.email, "full_name": user.full_name, "address": user.address}
+    return {"id": user.id, "email": user.email, "full_name": user.full_name, "address": user.address, "phone": user.phone}
+
+
+def customer_profile_json(user: User) -> dict:
+    return {"id": user.id, "email": user.email, "full_name": user.full_name, "phone": user.phone, "address": user.address}
+
+
+def customer_address_json(address: CustomerAddress) -> dict:
+    return {"id": address.id, "label": address.label, "address": address.address, "city": address.city, "state": address.state, "pincode": address.pincode, "is_default": address.is_default}
+
+
+class CustomerProfileInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    full_name: str = Field(min_length=2, max_length=120)
+    phone: str | None = Field(default=None, pattern=r"^[6-9][0-9]{9}$")
+
+
+class CustomerAddressInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    label: str = Field(min_length=2, max_length=40)
+    address: str = Field(min_length=5, max_length=1000)
+    city: str = Field(min_length=2, max_length=100)
+    state: str = Field(min_length=2, max_length=100)
+    pincode: str = Field(pattern=r"^[0-9]{6}$")
+    is_default: bool = False
+
+
+class CustomerPasswordInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_password: str = Field(min_length=8, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @model_validator(mode="after")
+    def password_must_change(self):
+        if self.current_password == self.new_password:
+            raise ValueError("New password must differ from the current password")
+        return self
+
+
+@app.get("/api/account/profile", tags=["customer account"])
+def get_customer_profile(user: User = Depends(require_user)):
+    return customer_profile_json(user)
+
+
+@app.put("/api/account/profile", tags=["customer account"])
+def update_customer_profile(payload: CustomerProfileInput, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    user.full_name = payload.full_name
+    user.phone = payload.phone
+    db.commit()
+    return customer_profile_json(user)
+
+
+@app.get("/api/account/addresses", tags=["customer account"])
+def list_customer_addresses(user: User = Depends(require_user), db: Session = Depends(get_db)):
+    addresses = db.scalars(
+        select(CustomerAddress)
+        .where(CustomerAddress.user_id == user.id)
+        .order_by(CustomerAddress.is_default.desc(), CustomerAddress.id.desc())
+    ).all()
+    return [customer_address_json(address) for address in addresses]
+
+
+@app.post("/api/account/addresses", status_code=201, tags=["customer account"])
+def create_customer_address(payload: CustomerAddressInput, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    existing = db.scalars(select(CustomerAddress).where(CustomerAddress.user_id == user.id)).all()
+    make_default = payload.is_default or not existing
+    if make_default:
+        for address in existing:
+            address.is_default = False
+    address = CustomerAddress(user_id=user.id, **{**payload.model_dump(), "is_default": make_default})
+    db.add(address)
+    try:
+        db.commit()
+        db.refresh(address)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(500, "Address could not be saved") from exc
+    return customer_address_json(address)
+
+
+@app.put("/api/account/addresses/{address_id}", tags=["customer account"])
+def update_customer_address(address_id: int, payload: CustomerAddressInput, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    address = db.scalar(select(CustomerAddress).where(CustomerAddress.id == address_id, CustomerAddress.user_id == user.id))
+    if not address:
+        raise HTTPException(404, "Address not found")
+    if payload.is_default:
+        for other in db.scalars(select(CustomerAddress).where(CustomerAddress.user_id == user.id, CustomerAddress.id != address.id)).all():
+            other.is_default = False
+    for key, value in payload.model_dump().items():
+        setattr(address, key, value)
+    db.commit()
+    return customer_address_json(address)
+
+
+@app.delete("/api/account/addresses/{address_id}", status_code=204, tags=["customer account"])
+def delete_customer_address(address_id: int, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    address = db.scalar(select(CustomerAddress).where(CustomerAddress.id == address_id, CustomerAddress.user_id == user.id))
+    if not address:
+        raise HTTPException(404, "Address not found")
+    was_default = address.is_default
+    db.delete(address)
+    if was_default:
+        replacement = db.scalar(
+            select(CustomerAddress).where(CustomerAddress.user_id == user.id, CustomerAddress.id != address_id).order_by(CustomerAddress.id.desc()).limit(1)
+        )
+        if replacement:
+            replacement.is_default = True
+    db.commit()
+
+
+@app.put("/api/account/password", tags=["customer account"])
+def update_customer_password(payload: CustomerPasswordInput, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    if not password_hasher.verify(payload.current_password, user.password_hash):
+        raise HTTPException(400, "Current password is incorrect")
+    user.password_hash = password_hasher.hash(payload.new_password)
+    db.commit()
+    return {"updated": True}
 
 
 class CartRequest(BaseModel):
@@ -301,6 +434,7 @@ class CheckoutRequest(BaseModel):
     state: str = Field(min_length=2, max_length=100)
     pincode: str = Field(pattern=r"^[0-9]{6}$")
     coupon_code: str | None = Field(default=None, max_length=64)
+    address_id: int | None = Field(default=None, gt=0)
 
 
 class SubscribeRequest(BaseModel):
@@ -321,6 +455,7 @@ class AdminProductInput(BaseModel):
 
 
 def order_json(order: Order, customer: str = "") -> dict:
+    safe_payment_method = order.payment_method if order.payment_method in {"cash_on_delivery", "card", "upi", "netbanking", "wallet"} else None
     return {
         "id": order.id,
         "customer": customer,
@@ -330,6 +465,8 @@ def order_json(order: Order, customer: str = "") -> dict:
         "discount": float(order.discount or 0),
         "shipping_fee": float(order.shipping_fee or 0),
         "coupon_code": order.coupon_code,
+        "payment_status": order.payment_status or "not_recorded",
+        "payment_method": safe_payment_method,
         "customer_name": order.customer_name,
         "customer_email": order.customer_email,
         "customer_phone": order.customer_phone,
@@ -501,6 +638,26 @@ def checkout(
 
     try:
         quote = checkout_quote(db, session_key, payload.coupon_code, lock=True)
+        delivery = {
+            "address": payload.address,
+            "city": payload.city,
+            "state": payload.state,
+            "pincode": payload.pincode,
+        }
+        if payload.address_id is not None:
+            saved_address = db.scalar(
+                select(CustomerAddress)
+                .where(CustomerAddress.id == payload.address_id, CustomerAddress.user_id == user.id)
+                .with_for_update()
+            )
+            if not saved_address:
+                raise HTTPException(404, "Saved address not found")
+            delivery = {
+                "address": saved_address.address,
+                "city": saved_address.city,
+                "state": saved_address.state,
+                "pincode": saved_address.pincode,
+            }
         order = Order(
             user_id=user.id,
             status="pending",
@@ -509,13 +666,14 @@ def checkout(
             shipping_fee=quote["shipping_fee"],
             total=quote["total"],
             coupon_code=quote["coupon_code"],
+            payment_status="unpaid",
             customer_name=payload.customer_name,
             customer_email=str(payload.email),
             customer_phone=payload.phone,
-            delivery_address=payload.address,
-            delivery_city=payload.city,
-            delivery_state=payload.state,
-            delivery_pincode=payload.pincode,
+            delivery_address=delivery["address"],
+            delivery_city=delivery["city"],
+            delivery_state=delivery["state"],
+            delivery_pincode=delivery["pincode"],
             idempotency_key=idempotency_key,
         )
         db.add(order)
@@ -645,14 +803,29 @@ def create_order(payload: OrderCreateRequest, user: User = Depends(require_user)
 
 
 @app.get("/api/orders")
-def customer_orders(user: User = Depends(require_user), db: Session = Depends(get_db)):
+def customer_orders(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=50),
+    user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    owned_orders = Order.user_id == user.id
+    total = db.scalar(select(func.count(Order.id)).where(owned_orders)) or 0
     orders = db.scalars(
         select(Order)
         .options(selectinload(Order.items))
-        .where(Order.user_id == user.id)
+        .where(owned_orders)
         .order_by(Order.created_at.desc(), Order.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     ).all()
-    return [order_json(order, user.email) for order in orders]
+    return {
+        "items": [order_json(order, order.customer_email or user.email) for order in orders],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "pages": (total + page_size - 1) // page_size,
+    }
 
 
 @app.get("/api/orders/{order_id}")

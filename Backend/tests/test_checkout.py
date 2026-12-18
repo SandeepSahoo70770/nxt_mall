@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, event, select, func
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.main import Base, CartItem, Category, Coupon, Order, OrderItem, Product, User, app, get_db, require_user
+from app.main import Base, CartItem, Category, Coupon, CustomerAddress, Order, OrderItem, Product, User, app, get_db, require_user
 
 
 class CheckoutIntegrationTests(unittest.TestCase):
@@ -24,7 +24,10 @@ class CheckoutIntegrationTests(unittest.TestCase):
         self.sessions = sessionmaker(bind=self.engine, expire_on_commit=False)
         self.session_key = "test_session_12345678"
         with self.sessions.begin() as db:
-            db.add(User(id=1, email="customer@example.test", password_hash="unused", full_name="Test Customer", address="Existing address", role="customer"))
+            db.add_all([
+                User(id=1, email="customer@example.test", password_hash="unused", full_name="Test Customer", address="Existing address", role="customer"),
+                User(id=2, email="other@example.test", password_hash="unused", full_name="Other Customer", address="Other address", role="customer"),
+            ])
             category = Category(name="Checkout", image="checkout.png")
             db.add(category)
             db.flush()
@@ -138,6 +141,27 @@ class CheckoutIntegrationTests(unittest.TestCase):
         spoofed = self.post_checkout(body={**self.payload(), "total": 0, "items": []})
         self.assertEqual(spoofed.status_code, 422)
         self.assertEqual(self.db_scalar(select(func.count()).select_from(Order)), 0)
+        self.assertEqual(self.db_scalar(select(func.count()).select_from(CartItem)), 1)
+
+    def test_checkout_uses_saved_address_snapshot_and_rejects_other_users_address(self):
+        with self.sessions.begin() as db:
+            own_address = CustomerAddress(user_id=1, label="Home", address="Saved Street 1", city="Pune", state="Maharashtra", pincode="411001", is_default=True)
+            other_address = CustomerAddress(user_id=2, label="Other", address="Private Street 2", city="Delhi", state="Delhi", pincode="110001", is_default=True)
+            db.add_all([own_address, other_address])
+            db.flush()
+            own_id, other_id = own_address.id, other_address.id
+
+        own_order = self.post_checkout(body=self.payload(address_id=own_id))
+        self.assertEqual(own_order.status_code, 201, own_order.text)
+        self.assertEqual(own_order.json()["delivery_address"], "Saved Street 1")
+        self.assertEqual(own_order.json()["delivery_city"], "Pune")
+
+        # The cart was cleared by the first successful order; add it back only to test a rejected foreign address.
+        with self.sessions.begin() as db:
+            db.add(CartItem(session_key=self.session_key, product_id=1, quantity=1))
+        foreign_order = self.post_checkout(body=self.payload(address_id=other_id))
+        self.assertEqual(foreign_order.status_code, 404)
+        self.assertEqual(self.db_scalar(select(func.count()).select_from(Order)), 1)
         self.assertEqual(self.db_scalar(select(func.count()).select_from(CartItem)), 1)
 
 
