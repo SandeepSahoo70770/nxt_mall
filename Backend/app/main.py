@@ -1,5 +1,5 @@
 """NxT Mall API. Persistent commerce data is stored in MySQL."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import logging
 import os
@@ -16,7 +16,7 @@ from fastapi.security import OAuth2PasswordBearer
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, create_engine, func, select
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, UniqueConstraint, create_engine, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload, sessionmaker
 
@@ -174,6 +174,19 @@ class OrderItem(Base):
     subtotal: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     order: Mapped[Order] = relationship(back_populates="items")
     product: Mapped[Product] = relationship()
+
+
+class OrderStatusHistory(Base):
+    __tablename__ = "order_status_history"
+    __table_args__ = (Index("ix_order_status_history_order_created", "order_id", "created_at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), nullable=False)
+    old_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    new_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    changed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+    order: Mapped[Order] = relationship()
+    changed_by: Mapped[User | None] = relationship()
 
 
 class Coupon(Base):
@@ -421,6 +434,10 @@ class OrderCreateRequest(BaseModel):
         if len(product_ids) != len(set(product_ids)):
             raise ValueError("Each product may appear only once in an order")
         return self
+
+
+class AdminOrderStatusInput(BaseModel):
+    status: str = Field(pattern="^(pending|confirmed|processing|shipped|delivered|cancelled)$")
 
 
 class CheckoutRequest(BaseModel):
@@ -1071,8 +1088,50 @@ def admin_customers(_: User = Depends(require_admin), db: Session = Depends(get_
 
 
 @app.get("/api/admin/orders")
-def admin_orders(_: User = Depends(require_admin), db: Session = Depends(get_db)):
-    return [{"id": o.id, "customer": db.get(User, o.user_id).email if o.user_id and db.get(User, o.user_id) else "", "status": o.status, "total": float(o.total), "created_at": o.created_at.isoformat() if o.created_at else None} for o in db.scalars(select(Order).order_by(Order.id.desc())).all()]
+def admin_orders(
+    q: str = Query(default="", max_length=200),
+    status: str | None = Query(default=None, pattern="^(pending|confirmed|processing|shipped|delivered|cancelled)$"),
+    payment_status: str | None = Query(default=None, max_length=20),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(422, "Start date must not be after end date")
+    stmt = select(Order, User.email).outerjoin(User, User.id == Order.user_id)
+    conditions = []
+    if q.strip():
+        term = f"%{q.strip()}%"
+        conditions.append((func.cast(Order.id, String).like(term)) | (Order.customer_email.ilike(term)) | (Order.customer_name.ilike(term)) | (User.email.ilike(term)))
+    if status:
+        conditions.append(Order.status == status)
+    if payment_status:
+        conditions.append(func.coalesce(Order.payment_status, "not_recorded") == payment_status)
+    if date_from:
+        conditions.append(Order.created_at >= datetime.combine(date_from, datetime.min.time()))
+    if date_to:
+        conditions.append(Order.created_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time()))
+    if conditions:
+        stmt = stmt.where(*conditions)
+    total = db.scalar(select(func.count(Order.id)).select_from(Order).outerjoin(User, User.id == Order.user_id).where(*conditions)) or 0
+    rows = db.execute(stmt.order_by(Order.created_at.desc(), Order.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
+    status_counts = dict(db.execute(select(Order.status, func.count(Order.id)).group_by(Order.status)).all())
+    stats = {
+        "total": db.scalar(select(func.count(Order.id))) or 0,
+        "pending": status_counts.get("pending", 0),
+        "confirmed": status_counts.get("confirmed", 0),
+        "processing": status_counts.get("processing", 0),
+        "shipped": status_counts.get("shipped", 0),
+        "delivered": status_counts.get("delivered", 0),
+        "cancelled": status_counts.get("cancelled", 0),
+        "order_value": float(db.scalar(select(func.coalesce(func.sum(Order.total), 0)).where(Order.status != "cancelled")) or 0),
+        "paid": db.scalar(select(func.count(Order.id)).where(Order.payment_status == "paid")) or 0,
+    }
+    items = [{"id": order.id, "customer": order.customer_email or user_email or "", "customer_name": order.customer_name, "status": order.status, "payment_status": order.payment_status or "not_recorded", "total": float(order.total), "created_at": order.created_at.isoformat() if order.created_at else None} for order, user_email in rows]
+    return {"items": items, "total": total, "page": page, "page_size": page_size, "stats": stats}
 
 
 @app.get("/api/admin/orders/{order_id}")
@@ -1081,37 +1140,48 @@ def admin_order_detail(order_id: int, _: User = Depends(require_admin), db: Sess
     if not order:
         raise HTTPException(404, "Order not found")
     customer = db.get(User, order.user_id) if order.user_id else None
-    return order_json(order, customer.email if customer else "")
+    payload = order_json(order, customer.email if customer else "")
+    payload["status_history"] = [
+        {"id": event.id, "old_status": event.old_status, "new_status": event.new_status, "changed_by": event.changed_by.full_name or event.changed_by.email if event.changed_by else "System", "created_at": event.created_at.isoformat() if event.created_at else None}
+        for event in db.scalars(select(OrderStatusHistory).options(selectinload(OrderStatusHistory.changed_by)).where(OrderStatusHistory.order_id == order_id).order_by(OrderStatusHistory.created_at, OrderStatusHistory.id)).all()
+    ]
+    return payload
 
 
 @app.patch("/api/admin/orders/{order_id}/status")
-def admin_update_order_status(order_id: int, status: str = Query(pattern="^(pending|processing|shipped|delivered|cancelled)$"), _: User = Depends(require_admin), db: Session = Depends(get_db)):
+def admin_update_order_status(order_id: int, payload: AdminOrderStatusInput, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    status = payload.status
     order = db.scalar(select(Order).options(selectinload(Order.items)).where(Order.id == order_id).with_for_update())
     if not order:
         raise HTTPException(404, "Order not found")
     if order.status == status:
-        return {"id": order.id, "status": order.status}
+        return {"id": order.id, "status": order.status, "changed": False}
+    transitions = {
+        "pending": {"confirmed", "cancelled"},
+        "confirmed": {"processing", "cancelled"},
+        "processing": {"shipped", "cancelled"},
+        "shipped": {"delivered"},
+        "delivered": set(),
+        "cancelled": set(),
+    }
+    if status not in transitions.get(order.status, set()):
+        raise HTTPException(409, f"Order cannot move from {order.status} to {status}")
+    previous_status = order.status
     try:
-        if order.status == "cancelled" or status == "cancelled":
+        if status == "cancelled":
             product_ids = [item.product_id for item in order.items]
             products = db.scalars(select(Product).where(Product.id.in_(product_ids)).order_by(Product.id).with_for_update()).all() if product_ids else []
             by_id = {product.id: product for product in products}
-            if status == "cancelled":
-                for item in order.items:
+            for item in order.items:
+                if item.product_id in by_id:
                     by_id[item.product_id].stock += item.quantity
-            else:
-                for item in order.items:
-                    product = by_id[item.product_id]
-                    if product.stock < item.quantity:
-                        raise HTTPException(409, f"Not enough stock to reopen order for {product.name}")
-                for item in order.items:
-                    by_id[item.product_id].stock -= item.quantity
         order.status = status
+        db.add(OrderStatusHistory(order_id=order.id, old_status=previous_status, new_status=status, changed_by_id=admin.id))
         db.commit()
     except Exception:
         db.rollback()
         raise
-    return {"id": order.id, "status": order.status}
+    return {"id": order.id, "status": order.status, "changed": True}
 
 
 @app.get("/api/admin/coupons")
