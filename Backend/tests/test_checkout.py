@@ -231,6 +231,9 @@ class CheckoutIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.put(f"/api/wishlist/1?session_key={guest_key}").status_code, 404)
 
     def test_product_discovery_filters_sorting_pagination_and_suggestions(self):
+        categories = self.client.get("/api/categories")
+        self.assertEqual(categories.status_code, 200, categories.text)
+        self.assertIn("Checkout", {category["name"] for category in categories.json()})
         with self.sessions.begin() as db:
             category = db.scalar(select(Category).where(Category.name == "Checkout"))
             db.add_all([
@@ -248,6 +251,9 @@ class CheckoutIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/products?sort=price_desc&limit=10").json()[0]["name"], "Checkout product")
         self.assertEqual(self.client.get("/api/products?sort=newest&limit=10").json()[0]["name"], "Gamma Shirt")
         self.assertEqual(self.client.get("/api/products?sort=top_rated&limit=10").json()[0]["name"], "Alpha Jacket")
+        wishlist = self.client.get("/api/products?ids=2&ids=4&limit=10")
+        self.assertEqual(wishlist.headers["X-Total-Count"], "2")
+        self.assertEqual({item["id"] for item in wishlist.json()}, {2, 4})
         name_matches = self.client.get("/api/products?q=beta&limit=10")
         self.assertEqual([item["name"] for item in name_matches.json()], ["Beta Shoes"])
         category_matches = self.client.get("/api/products?q=check&limit=10")

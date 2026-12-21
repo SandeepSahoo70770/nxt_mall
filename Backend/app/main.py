@@ -862,6 +862,7 @@ def list_products(
     max_price: Decimal | None = Query(default=None, ge=0),
     available: bool | None = None,
     discounted: bool | None = None,
+    ids: list[int] | None = Query(default=None),
     limit: int = Query(24, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
@@ -871,6 +872,8 @@ def list_products(
     stmt = select(Product).join(Category).where(Product.active.is_(True))
     if category:
         stmt = stmt.where(Category.name == category)
+    if ids is not None:
+        stmt = stmt.where(Product.id.in_(ids)) if ids else stmt.where(Product.id == -1)
     if q:
         pattern = f"%{q.strip()}%"
         stmt = stmt.where(or_(Product.name.ilike(pattern), Category.name.ilike(pattern)))
