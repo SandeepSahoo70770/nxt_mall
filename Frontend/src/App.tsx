@@ -20,11 +20,141 @@ type Product = {
   discount?: string
   image: string
   images?: string[]
+  stock?: number
 }
 
 type Category = { id: number; name: string; image: string }
 type HeroSlide = { eyebrow: string; lineOne: string; lineTwo: string; highlight: string; description: string; image: string; alt: string }
 type CartLine = { product: Product; quantity: number }
+
+function ProductDetailPage({ productId }: { productId: string }) {
+  const [product, setProduct] = useState<(Product & { stock: number }) | null>(null)
+  const [related, setRelated] = useState<Product[]>([])
+  const [loading, setLoading] = useState(true)
+  const [unavailable, setUnavailable] = useState(false)
+  const [error, setError] = useState('')
+  const [imageIndex, setImageIndex] = useState(0)
+  const [quantity, setQuantity] = useState(1)
+  const [saved, setSaved] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState('')
+
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      setLoading(true)
+      setUnavailable(false)
+      setError('')
+      try {
+        const response = await fetch(`${apiBase}/api/products/${encodeURIComponent(productId)}`)
+        if (response.status === 404) {
+          if (active) setUnavailable(true)
+          return
+        }
+        if (!response.ok) throw new Error('Product details could not be loaded. Try again.')
+        const data = await response.json() as Product & { stock: number }
+        if (!active) return
+        setProduct(data)
+        const [wishlistResult, relatedResult] = await Promise.allSettled([
+          fetch(`${apiBase}/api/wishlist?${sessionQuery()}`, { headers: authHeaders() }),
+          data.category ? fetch(`${apiBase}/api/products?category=${encodeURIComponent(data.category)}&limit=8`) : Promise.resolve(null),
+        ])
+        const wishlistResponse = wishlistResult.status === 'fulfilled' ? wishlistResult.value : null
+        const relatedResponse = relatedResult.status === 'fulfilled' ? relatedResult.value : null
+        if (active && wishlistResponse?.ok) {
+          const wishlistData = await wishlistResponse.json() as { productIds: number[] }
+          setSaved(wishlistData.productIds.includes(data.id))
+        }
+        if (active && relatedResponse?.ok) {
+          const relatedData = await relatedResponse.json() as Product[]
+          setRelated(relatedData.filter((item) => item.id !== data.id))
+        }
+      } catch (loadError) {
+        if (active) setError(loadError instanceof Error ? loadError.message : 'Product details could not be loaded.')
+      } finally {
+        if (active) setLoading(false)
+      }
+    }
+    void load()
+    return () => { active = false }
+  }, [productId])
+
+  const images = product?.images?.length ? product.images : product?.image ? [product.image] : []
+  const addToCart = async () => {
+    if (!product || product.stock < 1 || quantity > product.stock) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const response = await fetch(`${apiBase}/api/cart?${sessionQuery()}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({ product_id: product.id, quantity }),
+      })
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { detail?: string } | null
+        throw new Error(body?.detail || 'Could not add this product to your cart.')
+      }
+      setNotice(`${quantity} ${quantity === 1 ? 'item' : 'items'} added to your cart.`)
+    } catch (actionError) {
+      setError(actionError instanceof Error ? actionError.message : 'Could not update your cart.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const toggleWishlist = async () => {
+    if (!product) return
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      const response = await fetch(`${apiBase}/api/wishlist/${product.id}?${sessionQuery()}`, { method: 'PUT', headers: authHeaders() })
+      if (!response.ok) throw new Error('Wishlist could not be updated. Try again.')
+      const result = await response.json() as { saved: boolean }
+      setSaved(result.saved)
+      setNotice(result.saved ? 'Added to your wishlist.' : 'Removed from your wishlist.')
+    } catch (actionError) {
+      setError(actionError instanceof Error ? actionError.message : 'Wishlist could not be updated.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (loading) return <main className="product-detail-state page-container" role="status">Loading product details…</main>
+  if (unavailable) return <main className="product-detail-state page-container"><span className="eyebrow">PRODUCT UNAVAILABLE</span><h1>This product is unavailable.</h1><p>It may have been removed or is no longer listed.</p><a className="product-detail-back" href="/">Back to shopping</a></main>
+  if (error && !product) return <main className="product-detail-state page-container" role="alert"><span className="eyebrow">COULD NOT LOAD PRODUCT</span><h1>Product details are unavailable.</h1><p>{error}</p><a className="product-detail-back" href="/">Back to shopping</a></main>
+  if (!product) return null
+
+  const hasRating = Number(product.rating) > 0 && Boolean(product.reviews?.trim() && product.reviews !== '0')
+  return <main className="product-detail page-container">
+    <nav className="product-breadcrumb" aria-label="Breadcrumb"><a href="/">Home</a><span aria-hidden="true">/</span><span>{product.category}</span><span aria-hidden="true">/</span><span aria-current="page">{product.name}</span></nav>
+    <section className="product-detail-layout" aria-labelledby="product-detail-title">
+      <div className="product-detail-gallery">
+        <div className="product-detail-main-image">
+          {images.length ? <img src={productImageUrl(images[Math.min(imageIndex, images.length - 1)])} alt={`${product.name} — image ${imageIndex + 1} of ${images.length}`} /> : <div className="product-detail-no-image">Image unavailable</div>}
+          {product.discount && <span className="discount-badge">{product.discount}</span>}
+        </div>
+        {images.length > 1 && <div className="product-detail-thumbnails" aria-label="Product images">{images.map((image, index) => <button key={`${image}-${index}`} className={index === imageIndex ? 'selected' : ''} type="button" onClick={() => setImageIndex(index)} aria-label={`Show image ${index + 1}`} aria-pressed={index === imageIndex}><img src={productImageUrl(image, 180)} alt="" /></button>)}</div>}
+      </div>
+      <div className="product-detail-copy">
+        <p className="product-detail-category">{product.category}</p>
+        <h1 id="product-detail-title">{product.name}</h1>
+        {hasRating && <p className="product-detail-rating" aria-label={`Rated ${product.rating} out of 5, ${product.reviews} reviews`}><span aria-hidden="true">★</span> <strong>{product.rating}</strong> <span>({product.reviews})</span></p>}
+        <div className="product-detail-prices"><strong>{formatINR(product.price)}</strong>{product.oldPrice > product.price && <del>{formatINR(product.oldPrice)}</del>}{product.discount && <span>{product.discount} off</span>}</div>
+        <p className="product-detail-description">{product.description || 'No description is available for this product.'}</p>
+        <p className={product.stock > 0 ? 'product-detail-stock available' : 'product-detail-stock unavailable'} role="status">{product.stock > 0 ? `${product.stock} in stock` : 'Out of stock'}</p>
+        <div className="product-detail-actions">
+          <label className="product-quantity">Quantity <span><button type="button" onClick={() => setQuantity((value) => Math.max(1, value - 1))} disabled={quantity <= 1} aria-label="Decrease quantity">−</button><input type="number" min="1" max={Math.max(1, product.stock)} value={quantity} onChange={(event) => setQuantity(Math.min(Math.max(1, Number(event.target.value) || 1), Math.max(1, product.stock)))} aria-label="Quantity" /><button type="button" onClick={() => setQuantity((value) => Math.min(value + 1, Math.max(1, product.stock)))} disabled={quantity >= product.stock} aria-label="Increase quantity">+</button></span></label>
+          <button className="product-detail-add" type="button" onClick={() => void addToCart()} disabled={busy || product.stock < 1}><Icon name="cart" />{busy ? 'Please wait…' : product.stock < 1 ? 'Out of stock' : 'Add to Cart'}</button>
+          <button className={saved ? 'product-detail-wishlist saved' : 'product-detail-wishlist'} type="button" onClick={() => void toggleWishlist()} disabled={busy} aria-pressed={saved}><Icon name="heart" />{saved ? 'In Wishlist' : 'Add to Wishlist'}</button>
+        </div>
+        {error && <p className="product-detail-message error" role="alert">{error}</p>}
+        {notice && <p className="product-detail-message success" role="status">{notice}</p>}
+      </div>
+    </section>
+    {related.length > 0 && <section className="product-related" aria-labelledby="related-products-title"><div className="eyebrow">MORE TO EXPLORE</div><h2 id="related-products-title">Related products</h2><div className="product-related-grid">{related.slice(0, 4).map((item) => <a className="product-related-card" href={`/products/${item.id}`} key={item.id}><img src={productImageUrl(item.image, 360)} alt={item.name} loading="lazy" /><span>{item.name}</span><strong>{formatINR(item.price)}</strong></a>)}</div></section>}
+  </main>
+}
 
 const apiBase = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'
 const getSessionKey = () => {
@@ -36,6 +166,10 @@ const getSessionKey = () => {
   return key
 }
 const sessionQuery = () => `session_key=${encodeURIComponent(getSessionKey())}`
+const authHeaders = (): Record<string, string> => {
+  const token = localStorage.getItem('nxtmall_access_token')
+  return token ? { Authorization: `Bearer ${token}` } : {}
+}
 
 const imageUrl = (id: string, width = 600) => `https://images.unsplash.com/${id}?auto=format&fit=crop&w=${width}&q=85`
 const productImageUrl = (path: string, width = 800) => path.startsWith('/uploads/') ? `${apiBase}${path}` : path.startsWith('/') || path.startsWith('http') ? path : imageUrl(path, width)
@@ -57,16 +191,7 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
   return <svg {...common}><path d="m7 10 5 5 5-5" /></svg>
 }
 
-function App() {
-  if (window.location.pathname.startsWith('/admin')) return <AdminApp />
-  if (window.location.pathname === '/auth') return <AuthPage />
-  if (window.location.pathname === '/checkout') return <CheckoutPage />
-  if (window.location.pathname === '/my-orders') return <MyOrdersPage />
-  if (window.location.pathname === '/account') return <AccountPage />
-  const orderDetailsMatch = window.location.pathname.match(/^\/orders\/(\d+)$/)
-  if (orderDetailsMatch) return <CustomerOrderDetailsPage orderId={orderDetailsMatch[1]} />
-  const confirmationMatch = window.location.pathname.match(/^\/order-confirmation\/(\d+)$/)
-  if (confirmationMatch) return <OrderConfirmationPage orderId={confirmationMatch[1]} />
+function Storefront() {
   const [products, setProducts] = useState<Product[]>([])
   const [categories, setCategories] = useState<Category[]>([])
   const [heroSlides, setHeroSlides] = useState<HeroSlide[]>([])
@@ -101,8 +226,8 @@ function App() {
           fetch(`${apiBase}/api/products`),
           fetch(`${apiBase}/api/categories`),
           fetch(`${apiBase}/api/hero-slides`),
-          fetch(`${apiBase}/api/cart?${sessionQuery()}`),
-          fetch(`${apiBase}/api/wishlist?${sessionQuery()}`),
+          fetch(`${apiBase}/api/cart?${sessionQuery()}`, { headers: authHeaders() }),
+          fetch(`${apiBase}/api/wishlist?${sessionQuery()}`, { headers: authHeaders() }),
         ])
         if (![productResponse, categoryResponse, slideResponse, cartResponse, wishlistResponse].every((response) => response.ok)) {
           throw new Error('Could not load storefront data from the database.')
@@ -204,7 +329,7 @@ function App() {
 
   const toggleWishlist = async (id: number) => {
     try {
-      const response = await fetch(`${apiBase}/api/wishlist/${id}?${sessionQuery()}`, { method: 'PUT' })
+      const response = await fetch(`${apiBase}/api/wishlist/${id}?${sessionQuery()}`, { method: 'PUT', headers: authHeaders() })
       if (!response.ok) throw new Error('Wishlist could not be updated.')
       const result = await response.json() as { saved: boolean }
       setWishlist((saved) => {
@@ -221,7 +346,7 @@ function App() {
   const addToCart = async (id: number) => {
     try {
       const response = await fetch(`${apiBase}/api/cart?${sessionQuery()}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ product_id: id, quantity: 1 }),
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() }, body: JSON.stringify({ product_id: id, quantity: 1 }),
       })
       if (!response.ok) throw new Error('Could not add this product to your cart.')
       const result = await response.json() as { items: CartLine[] }
@@ -233,10 +358,24 @@ function App() {
 
   const removeFromCart = async (id: number) => {
     try {
-      const response = await fetch(`${apiBase}/api/cart/${id}?${sessionQuery()}`, { method: 'DELETE' })
+      const response = await fetch(`${apiBase}/api/cart/${id}?${sessionQuery()}`, { method: 'DELETE', headers: authHeaders() })
       if (!response.ok) throw new Error('Could not update your cart.')
       const result = await response.json() as { items: CartLine[] }
       setCart(result.items)
+    } catch (error) {
+      setCatalogError(error instanceof Error ? error.message : 'Could not update your cart.')
+    }
+  }
+
+  const updateCartQuantity = async (id: number, quantity: number) => {
+    try {
+      const response = await fetch(`${apiBase}/api/cart/${id}?${sessionQuery()}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json', ...authHeaders() }, body: JSON.stringify({ quantity }),
+      })
+      const result = await response.json() as { detail?: string; items?: CartLine[] }
+      if (!response.ok || !result.items) throw new Error(result.detail || 'Could not update your cart.')
+      setCart(result.items)
+      setCatalogError('')
     } catch (error) {
       setCatalogError(error instanceof Error ? error.message : 'Could not update your cart.')
     }
@@ -259,6 +398,13 @@ function App() {
     localStorage.removeItem('nxtmall_user')
     setCurrentUser(null)
     setProfileOpen(false)
+    void Promise.all([
+      fetch(`${apiBase}/api/cart?${sessionQuery()}`),
+      fetch(`${apiBase}/api/wishlist?${sessionQuery()}`),
+    ]).then(async ([cartResponse, wishlistResponse]) => {
+      if (cartResponse.ok) setCart((await cartResponse.json() as { items: CartLine[] }).items)
+      if (wishlistResponse.ok) setWishlist(new Set((await wishlistResponse.json() as { productIds: number[] }).productIds))
+    }).catch(() => { setCart([]); setWishlist(new Set()) })
   }
 
   const hero = heroSlides[heroIndex]
@@ -342,8 +488,8 @@ function App() {
                 const imageIndex = Math.min(productGalleryIndexes[product.id] || 0, gallery.length - 1)
                 const moveImage = (next: number) => setProductGalleryIndexes(current => ({ ...current, [product.id]: (next + gallery.length) % gallery.length }))
                 return <article className="product-card" key={product.id}>
-                  <div className="product-image"><img src={productImageUrl(gallery[imageIndex])} alt={`${product.name}, image ${imageIndex + 1} of ${gallery.length}`} loading="lazy" />{product.discount && <span className="discount-badge">{product.discount}</span>}<button className={wishlist.has(product.id) ? 'wishlist-button saved' : 'wishlist-button'} onClick={() => toggleWishlist(product.id)} aria-label={`${wishlist.has(product.id) ? 'Remove from' : 'Add to'} wishlist: ${product.name}`}><Icon name="heart" size={19} /></button>{gallery.length > 1 && <div className="product-gallery-navigation"><button type="button" onClick={() => moveImage(imageIndex - 1)} aria-label={`Previous ${product.name} image`}>‹</button><div>{gallery.map((_, index) => <button type="button" key={index} className={imageIndex === index ? 'selected' : ''} onClick={() => moveImage(index)} aria-label={`Show ${product.name} image ${index + 1}`} aria-pressed={imageIndex === index}/>)}</div><button type="button" onClick={() => moveImage(imageIndex + 1)} aria-label={`Next ${product.name} image`}>›</button></div>}</div>
-                  <div className="product-information"><div><p className="product-category">{product.category}</p><h3>{product.name}</h3><p className="product-description">{product.description}</p><div className="rating"><span>★</span><strong>{product.rating}</strong><small>({product.reviews})</small></div></div><div className="product-price"><strong>{formatINR(product.price)}</strong><del>{formatINR(product.oldPrice)}</del></div></div>
+                  <div className="product-image"><a className="product-card-image-link" href={`/products/${product.id}`} aria-label={`View ${product.name}`}><img src={productImageUrl(gallery[imageIndex])} alt={`${product.name}, image ${imageIndex + 1} of ${gallery.length}`} loading="lazy" /></a>{product.discount && <span className="discount-badge">{product.discount}</span>}<button className={wishlist.has(product.id) ? 'wishlist-button saved' : 'wishlist-button'} onClick={() => toggleWishlist(product.id)} aria-label={`${wishlist.has(product.id) ? 'Remove from' : 'Add to'} wishlist: ${product.name}`}><Icon name="heart" size={19} /></button>{gallery.length > 1 && <div className="product-gallery-navigation"><button type="button" onClick={() => moveImage(imageIndex - 1)} aria-label={`Previous ${product.name} image`}>‹</button><div>{gallery.map((_, index) => <button type="button" key={index} className={imageIndex === index ? 'selected' : ''} onClick={() => moveImage(index)} aria-label={`Show ${product.name} image ${index + 1}`} aria-pressed={imageIndex === index}/>)}</div><button type="button" onClick={() => moveImage(imageIndex + 1)} aria-label={`Next ${product.name} image`}>›</button></div>}</div>
+                  <div className="product-information"><div><p className="product-category">{product.category}</p><h3><a className="product-detail-link" href={`/products/${product.id}`}>{product.name}</a></h3><p className="product-description">{product.description}</p><div className="rating"><span>★</span><strong>{product.rating}</strong><small>({product.reviews})</small></div></div><div className="product-price"><strong>{formatINR(product.price)}</strong><del>{formatINR(product.oldPrice)}</del></div></div>
                   <button className="add-to-cart" onClick={() => void addToCart(product.id)}><Icon name="cart" size={16} /> Add to Cart</button>
                 </article>
               })}
@@ -368,9 +514,25 @@ function App() {
         <div className="footer-bottom page-container"><span>© 2025 NxT Mall. All rights reserved.</span><span><a href="#footer">Privacy Policy</a><i /> <a href="#footer">Terms & Conditions</a></span></div>
       </footer>
 
-      {cartOpen && <div className="overlay" role="presentation" onClick={() => setCartOpen(false)}><aside className="cart-drawer" role="dialog" aria-modal="true" aria-label="Your shopping cart" onClick={(event) => event.stopPropagation()}><div className="drawer-heading"><div><span className="eyebrow">YOUR BAG</span><h2>Shopping Cart <small>({cartCount})</small></h2></div><button className="drawer-close" onClick={() => setCartOpen(false)} aria-label="Close cart"><Icon name="close" /></button></div>{cartCount === 0 ? <div className="cart-empty"><span className="empty-cart-icon"><Icon name="cart" size={28} /></span><strong>Your cart is empty</strong><p>Find something lovely for your everyday.</p><button className="drawer-shop" onClick={() => { setCartOpen(false); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }}>Continue Shopping <Icon name="arrow" size={16} /></button></div> : <div className="cart-filled">{cart.map(({ product, quantity }) => <div className="cart-feedback" key={product.id}><span>{product.name} × {quantity}</span><strong>{formatINR(product.price * quantity)}</strong><button onClick={() => void removeFromCart(product.id)} aria-label={`Remove ${product.name} from cart`}>Remove</button></div>)}<div className="cart-total"><span>Subtotal</span><strong>{formatINR(cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0))}</strong></div><a className="drawer-shop" href="/checkout">Proceed to checkout <Icon name="arrow" size={16} /></a><button className="cart-continue" onClick={() => setCartOpen(false)}>Continue Shopping</button></div>}<div className="drawer-note"><Icon name="shield" size={16} /> Secure checkout with trusted payment methods</div></aside></div>}
+      {cartOpen && <div className="overlay" role="presentation" onClick={() => setCartOpen(false)}><aside className="cart-drawer" role="dialog" aria-modal="true" aria-label="Your shopping cart" onClick={(event) => event.stopPropagation()}><div className="drawer-heading"><div><span className="eyebrow">YOUR BAG</span><h2>Shopping Cart <small>({cartCount})</small></h2></div><button className="drawer-close" onClick={() => setCartOpen(false)} aria-label="Close cart"><Icon name="close" /></button></div>{cartCount === 0 ? <div className="cart-empty"><span className="empty-cart-icon"><Icon name="cart" size={28} /></span><strong>Your cart is empty</strong><p>Find something lovely for your everyday.</p><button className="drawer-shop" onClick={() => { setCartOpen(false); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }}>Continue Shopping <Icon name="arrow" size={16} /></button></div> : <div className="cart-filled">{catalogError && <p className="cart-error" role="alert">{catalogError}</p>}{cart.map(({ product, quantity }) => <div className="cart-feedback" key={product.id}><span>{product.name}</span><div className="cart-line-quantity"><button onClick={() => void updateCartQuantity(product.id, quantity - 1)} disabled={quantity <= 1} aria-label={`Decrease ${product.name} quantity`}>−</button><output>{quantity}</output><button onClick={() => void updateCartQuantity(product.id, quantity + 1)} disabled={quantity >= (product.stock ?? 99)} aria-label={`Increase ${product.name} quantity`}>+</button></div><strong>{formatINR(product.price * quantity)}</strong><button onClick={() => void removeFromCart(product.id)} aria-label={`Remove ${product.name} from cart`}>Remove</button></div>)}<div className="cart-total"><span>Subtotal</span><strong>{formatINR(cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0))}</strong></div><a className="drawer-shop" href="/checkout">Proceed to checkout <Icon name="arrow" size={16} /></a><button className="cart-continue" onClick={() => setCartOpen(false)}>Continue Shopping</button></div>}<div className="drawer-note"><Icon name="shield" size={16} /> Secure checkout with trusted payment methods</div></aside></div>}
     </div>
   )
+}
+
+function App() {
+  const pathname = window.location.pathname
+  if (pathname.startsWith('/admin')) return <AdminApp />
+  if (pathname === '/auth') return <AuthPage />
+  if (pathname === '/checkout') return <CheckoutPage />
+  if (pathname === '/my-orders') return <MyOrdersPage />
+  if (pathname === '/account') return <AccountPage />
+  const productDetailMatch = pathname.match(/^\/products\/(\d+)\/?$/)
+  if (productDetailMatch) return <ProductDetailPage productId={productDetailMatch[1]} />
+  const orderDetailsMatch = pathname.match(/^\/orders\/(\d+)$/)
+  if (orderDetailsMatch) return <CustomerOrderDetailsPage orderId={orderDetailsMatch[1]} />
+  const confirmationMatch = pathname.match(/^\/order-confirmation\/(\d+)$/)
+  if (confirmationMatch) return <OrderConfirmationPage orderId={confirmationMatch[1]} />
+  return <Storefront />
 }
 
 export default App

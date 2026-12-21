@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, event, select, func
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.main import Base, CartItem, Category, Coupon, CustomerAddress, Order, OrderItem, Product, User, app, get_db, require_user
+from app.main import Base, CartItem, Category, Coupon, CustomerAddress, Order, OrderItem, Product, ProductImage, User, app, get_db, require_user
 
 
 class CheckoutIntegrationTests(unittest.TestCase):
@@ -22,7 +22,7 @@ class CheckoutIntegrationTests(unittest.TestCase):
 
         Base.metadata.create_all(self.engine)
         self.sessions = sessionmaker(bind=self.engine, expire_on_commit=False)
-        self.session_key = "test_session_12345678"
+        self.session_key = "nxtmall_123e4567-e89b-42d3-a456-426614174000"
         with self.sessions.begin() as db:
             db.add_all([
                 User(id=1, email="customer@example.test", password_hash="unused", full_name="Test Customer", address="Existing address", role="customer"),
@@ -142,6 +142,45 @@ class CheckoutIntegrationTests(unittest.TestCase):
         self.assertEqual(spoofed.status_code, 422)
         self.assertEqual(self.db_scalar(select(func.count()).select_from(Order)), 0)
         self.assertEqual(self.db_scalar(select(func.count()).select_from(CartItem)), 1)
+
+    def test_cart_session_key_must_match_storefront_uuid_format(self):
+        response = self.client.get("/api/cart?session_key=test_session_12345678")
+        self.assertEqual(response.status_code, 422)
+        accepted = self.client.get(f"/api/cart?session_key={self.session_key}")
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
+    def test_product_detail_gallery_to_cart_quantity_workflow(self):
+        fallback_detail = self.client.get("/api/products/1")
+        self.assertEqual(fallback_detail.status_code, 200, fallback_detail.text)
+        self.assertEqual(fallback_detail.json()["images"], ["/checkout.png"])
+        with self.sessions.begin() as db:
+            db.add(ProductImage(product_id=1, image="/uploads/checkout-detail.png", sort_order=1))
+
+        detail = self.client.get("/api/products/1")
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertEqual(detail.json()["name"], "Checkout product")
+        self.assertEqual(detail.json()["images"], ["/uploads/checkout-detail.png"])
+        self.assertEqual(detail.json()["stock"], 5)
+
+        detail_session = "nxtmall_223e4567-e89b-42d3-a456-426614174000"
+        added = self.client.post(
+            f"/api/cart?session_key={detail_session}",
+            json={"product_id": detail.json()["id"], "quantity": 3},
+        )
+        self.assertEqual(added.status_code, 201, added.text)
+        self.assertEqual(added.json()["count"], 3)
+        self.assertEqual(added.json()["items"][0]["product"]["name"], detail.json()["name"])
+        self.assertEqual(added.json()["items"][0]["quantity"], 3)
+        self.assertEqual(
+            self.db_scalar(select(CartItem.quantity).where(CartItem.session_key == detail_session, CartItem.product_id == 1)),
+            3,
+        )
+
+    def test_unavailable_product_detail_returns_404(self):
+        self.assertEqual(self.client.get("/api/products/999").status_code, 404)
+        with self.sessions.begin() as db:
+            db.get(Product, 1).active = False
+        self.assertEqual(self.client.get("/api/products/1").status_code, 404)
 
     def test_checkout_uses_saved_address_snapshot_and_rejects_other_users_address(self):
         with self.sessions.begin() as db:

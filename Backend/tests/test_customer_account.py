@@ -7,11 +7,12 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.main import Base, User, app, get_db, password_hasher, require_user
+from app.main import Base, User, app, auth_rate_limiter, get_db, password_hasher, require_user
 
 
 class CustomerAccountTests(unittest.TestCase):
     def setUp(self):
+        auth_rate_limiter.clear()
         self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
 
         @event.listens_for(self.engine, "connect")
@@ -45,6 +46,7 @@ class CustomerAccountTests(unittest.TestCase):
         self.client = TestClient(app)
 
     def tearDown(self):
+        auth_rate_limiter.clear()
         self.client.close()
         app.dependency_overrides.clear()
         app.dependency_overrides.update(self.previous_overrides)
@@ -127,6 +129,47 @@ class CustomerAccountTests(unittest.TestCase):
     def test_unauthenticated_account_access_is_rejected(self):
         app.dependency_overrides.pop(require_user, None)
         self.assertEqual(self.client.get("/api/account/profile").status_code, 401)
+
+    def test_customer_cannot_access_admin_endpoint(self):
+        self.assertEqual(self.client.get("/api/admin/overview").status_code, 403)
+
+    def test_login_is_rate_limited_per_client(self):
+        for _ in range(10):
+            response = self.client.post("/api/auth/login", json={"email": "first@example.com", "password": "WrongPassword123!"})
+            self.assertEqual(response.status_code, 401)
+        limited = self.client.post("/api/auth/login", json={"email": "first@example.com", "password": "WrongPassword123!"})
+        self.assertEqual(limited.status_code, 429)
+        self.assertIn("Retry-After", limited.headers)
+
+    def test_signup_is_rate_limited_per_client(self):
+        for index in range(5):
+            response = self.client.post("/api/auth/signup", json={
+                "email": f"new{index}@example.com",
+                "password": "NewCustomerPassword123!",
+                "full_name": "New Customer",
+                "address": "10 New Street",
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+        limited = self.client.post("/api/auth/signup", json={
+            "email": "new5@example.com",
+            "password": "NewCustomerPassword123!",
+            "full_name": "New Customer",
+            "address": "10 New Street",
+        })
+        self.assertEqual(limited.status_code, 429)
+        self.assertIn("Retry-After", limited.headers)
+
+    def test_validation_errors_do_not_echo_submitted_secrets(self):
+        submitted_secret = "NeverEchoThisPassword123!"
+        response = self.client.post("/api/auth/signup", json={
+            "email": "not-an-email",
+            "password": submitted_secret,
+            "full_name": "Test Customer",
+            "address": "10 Test Street",
+        })
+        self.assertEqual(response.status_code, 422)
+        self.assertNotIn(submitted_secret, response.text)
+        self.assertNotIn('"input"', response.text)
 
 
 if __name__ == "__main__":

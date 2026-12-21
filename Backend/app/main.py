@@ -1,31 +1,53 @@
 """NxT Mall API. Persistent commerce data is stored in MySQL."""
 from datetime import datetime, timedelta, timezone
+from collections import deque
 from decimal import Decimal
 import logging
+from math import ceil
 import os
 import secrets
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from typing import Generator
+from typing import Annotated
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 import jwt
 from pwdlib import PasswordHash
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, create_engine, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload, sessionmaker
 
 
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-DATABASE_URL = os.getenv("DATABASE_URL", "mysql+pymysql://nxtmall:nxtmall@127.0.0.1:3306/nxt_mall?charset=utf8mb4")
-engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=1800)
+def required_setting(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Required environment variable {name} is missing")
+    return value
+
+
+DATABASE_URL = required_setting("DATABASE_URL")
+try:
+    database_url = make_url(DATABASE_URL)
+except Exception as exc:
+    raise RuntimeError("DATABASE_URL must be a valid MySQL/PyMySQL URL") from exc
+if database_url.drivername != "mysql+pymysql" or not all((database_url.username, database_url.password, database_url.host, database_url.database)):
+    raise RuntimeError("DATABASE_URL must include MySQL/PyMySQL, username, password, host, and database")
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=1800, hide_parameters=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
@@ -199,14 +221,99 @@ def get_db() -> Generator[Session, None, None]:
 
 
 app = FastAPI(title="NxT Mall API", version="1.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","), allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+
+
+class AuthRateLimiter:
+    def __init__(self, max_buckets: int = 10_000):
+        self._events: dict[tuple[str, str], tuple[int, deque[float]]] = {}
+        self._lock = Lock()
+        self._max_buckets = max_buckets
+        self._checks = 0
+
+    def _prune(self, now: float) -> None:
+        for key, (window, events) in list(self._events.items()):
+            while events and events[0] + window <= now:
+                events.popleft()
+            if not events:
+                del self._events[key]
+
+    def retry_after(self, key: tuple[str, str], limit: int, window: int) -> int:
+        now = monotonic()
+        with self._lock:
+            events_entry = self._events.get(key)
+            if events_entry is None:
+                if len(self._events) >= self._max_buckets:
+                    self._prune(now)
+                if len(self._events) >= self._max_buckets:
+                    return window
+                events = deque()
+                self._events[key] = (window, events)
+            else:
+                _, events = events_entry
+
+            while events and events[0] + window <= now:
+                events.popleft()
+            if len(events) >= limit:
+                return max(1, ceil(events[0] + window - now))
+            events.append(now)
+            self._checks += 1
+            if self._checks % 128 == 0:
+                self._prune(now)
+            return 0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._events.clear()
+            self._checks = 0
+
+
+auth_rate_limiter = AuthRateLimiter()
+
+
+def enforce_auth_rate_limit(request: Request, action: str, limit: int, window: int) -> None:
+    source = request.client.host if request.client else "unknown"
+    retry_after = auth_rate_limiter.retry_after((action, source), limit, window)
+    if retry_after:
+        raise HTTPException(429, "Too many attempts. Try again later.", headers={"Retry-After": str(retry_after)})
+
+
+cors_origins = [origin.strip().rstrip("/") for origin in required_setting("CORS_ORIGINS").split(",") if origin.strip()]
+for origin in cors_origins:
+    parsed_origin = urlsplit(origin)
+    if "*" in origin or parsed_origin.scheme not in {"http", "https"} or not parsed_origin.netloc or parsed_origin.path or parsed_origin.query or parsed_origin.fragment:
+        raise RuntimeError("CORS_ORIGINS must be comma-separated HTTP(S) origins without paths or wildcards")
+if not cors_origins:
+    raise RuntimeError("CORS_ORIGINS must contain at least one allowed origin")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(dict.fromkeys(cors_origins)),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+)
 UPLOAD_ROOT = Path(__file__).resolve().parents[1] / "uploads"
 PRODUCT_UPLOAD_DIR = UPLOAD_ROOT / "products"
 PRODUCT_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=UPLOAD_ROOT), name="uploads")
 
-JWT_SECRET = os.getenv("JWT_SECRET", "development-only-change-this-secret")
-JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "60"))
+
+@app.exception_handler(RequestValidationError)
+async def sanitized_validation_error(_: Request, exc: RequestValidationError):
+    details = [
+        {"loc": list(error.get("loc", ())), "msg": error.get("msg", "Invalid value"), "type": error.get("type", "value_error")}
+        for error in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": details})
+
+JWT_SECRET = required_setting("JWT_SECRET")
+if JWT_SECRET == "development-only-change-this-secret" or len(JWT_SECRET.encode("utf-8")) < 32:
+    raise RuntimeError("JWT_SECRET must be a non-placeholder value of at least 32 bytes")
+try:
+    JWT_EXPIRE_MINUTES = int(required_setting("JWT_EXPIRE_MINUTES"))
+except ValueError as exc:
+    raise RuntimeError("JWT_EXPIRE_MINUTES must be an integer") from exc
+if not 1 <= JWT_EXPIRE_MINUTES <= 1440:
+    raise RuntimeError("JWT_EXPIRE_MINUTES must be between 1 and 1440")
 password_hasher = PasswordHash.recommended()
 bearer_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 
@@ -219,6 +326,9 @@ class Credentials(BaseModel):
 class SignupCredentials(Credentials):
     full_name: str = Field(min_length=2, max_length=120)
     address: str = Field(min_length=5, max_length=1000)
+
+
+SessionKey = Annotated[str, Query(pattern=r"^nxtmall_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")]
 
 
 def issue_token(user: User) -> str:
@@ -245,7 +355,8 @@ def require_admin(user: User = Depends(require_user)) -> User:
 
 
 @app.post("/api/auth/signup", status_code=201, tags=["authentication"])
-def signup(payload: SignupCredentials, db: Session = Depends(get_db)):
+def signup(payload: SignupCredentials, request: Request, db: Session = Depends(get_db)):
+    enforce_auth_rate_limit(request, "signup", 5, 600)
     email = str(payload.email).lower()
     if db.scalar(select(User).where(User.email == email)):
         raise HTTPException(409, "An account with this email already exists")
@@ -257,7 +368,8 @@ def signup(payload: SignupCredentials, db: Session = Depends(get_db)):
 
 
 @app.post("/api/auth/login", tags=["authentication"])
-def login(payload: Credentials, db: Session = Depends(get_db)):
+def login(payload: Credentials, request: Request, db: Session = Depends(get_db)):
+    enforce_auth_rate_limit(request, "login", 10, 60)
     user = db.scalar(select(User).where(User.email == str(payload.email).lower()))
     if not user or not password_hasher.verify(payload.password, user.password_hash):
         raise HTTPException(401, "Email or password is incorrect", headers={"WWW-Authenticate": "Bearer"})
@@ -267,7 +379,8 @@ def login(payload: Credentials, db: Session = Depends(get_db)):
 
 
 @app.post("/api/admin/auth/login", tags=["admin authentication"])
-def admin_login(payload: Credentials, db: Session = Depends(get_db)):
+def admin_login(payload: Credentials, request: Request, db: Session = Depends(get_db)):
+    enforce_auth_rate_limit(request, "login", 10, 60)
     user = db.scalar(select(User).where(User.email == str(payload.email).lower()))
     if not user or user.role != "admin" or not password_hasher.verify(payload.password, user.password_hash):
         raise HTTPException(401, "Admin email or password is incorrect", headers={"WWW-Authenticate": "Bearer"})
@@ -611,7 +724,7 @@ def db_health(db: Session = Depends(get_db)):
 
 @app.get("/api/checkout/quote")
 def get_checkout_quote(
-    session_key: str = Query(min_length=8, max_length=80),
+    session_key: SessionKey,
     coupon_code: str | None = Query(default=None, max_length=64),
     _: User = Depends(require_user),
     db: Session = Depends(get_db),
@@ -623,7 +736,7 @@ def get_checkout_quote(
 @app.post("/api/checkout", status_code=201)
 def checkout(
     payload: CheckoutRequest,
-    session_key: str = Query(min_length=8, max_length=80),
+    session_key: SessionKey,
     idempotency_key: str = Header(alias="Idempotency-Key", min_length=16, max_length=80, pattern=r"^[A-Za-z0-9._:-]+$"),
     user: User = Depends(require_user),
     db: Session = Depends(get_db),
@@ -841,13 +954,13 @@ def customer_order_detail(order_id: int, user: User = Depends(require_user), db:
 
 
 @app.get("/api/cart")
-def get_cart(session_key: str = Query(min_length=8, max_length=80), db: Session = Depends(get_db)):
+def get_cart(session_key: SessionKey, db: Session = Depends(get_db)):
     items = db.scalars(select(CartItem).where(CartItem.session_key == session_key)).all()
     return {"items": [{"product": product_json(i.product), "quantity": i.quantity} for i in items], "count": sum(i.quantity for i in items)}
 
 
 @app.post("/api/cart", status_code=201)
-def add_cart_item(payload: CartRequest, session_key: str = Query(min_length=8, max_length=80), db: Session = Depends(get_db)):
+def add_cart_item(payload: CartRequest, session_key: SessionKey, db: Session = Depends(get_db)):
     if not db.get(Product, payload.product_id):
         raise HTTPException(404, "Product not found")
     item = db.scalar(select(CartItem).where(CartItem.session_key == session_key, CartItem.product_id == payload.product_id))
@@ -860,7 +973,7 @@ def add_cart_item(payload: CartRequest, session_key: str = Query(min_length=8, m
 
 
 @app.delete("/api/cart/{product_id}")
-def remove_cart_item(product_id: int, session_key: str = Query(min_length=8, max_length=80), db: Session = Depends(get_db)):
+def remove_cart_item(product_id: int, session_key: SessionKey, db: Session = Depends(get_db)):
     item = db.scalar(select(CartItem).where(CartItem.session_key == session_key, CartItem.product_id == product_id))
     if item:
         db.delete(item)
@@ -869,13 +982,13 @@ def remove_cart_item(product_id: int, session_key: str = Query(min_length=8, max
 
 
 @app.get("/api/wishlist")
-def get_wishlist(session_key: str = Query(min_length=8, max_length=80), db: Session = Depends(get_db)):
+def get_wishlist(session_key: SessionKey, db: Session = Depends(get_db)):
     ids = db.scalars(select(WishlistItem.product_id).where(WishlistItem.session_key == session_key)).all()
     return {"productIds": ids}
 
 
 @app.put("/api/wishlist/{product_id}")
-def toggle_wishlist(product_id: int, session_key: str = Query(min_length=8, max_length=80), db: Session = Depends(get_db)):
+def toggle_wishlist(product_id: int, session_key: SessionKey, db: Session = Depends(get_db)):
     if not db.get(Product, product_id):
         raise HTTPException(404, "Product not found")
     item = db.scalar(select(WishlistItem).where(WishlistItem.session_key == session_key, WishlistItem.product_id == product_id))
@@ -887,7 +1000,6 @@ def toggle_wishlist(product_id: int, session_key: str = Query(min_length=8, max_
         saved = True
     db.commit()
     return {"productId": product_id, "saved": saved}
-
 
 @app.post("/api/newsletter", status_code=201)
 def subscribe(payload: SubscribeRequest, db: Session = Depends(get_db)):
