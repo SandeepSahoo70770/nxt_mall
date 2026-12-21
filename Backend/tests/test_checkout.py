@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, event, select, func
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.main import Base, CartItem, Category, Coupon, CustomerAddress, Order, OrderItem, Product, ProductImage, User, app, get_db, require_user
+from app.main import Base, CartItem, Category, Coupon, CustomerAddress, Order, OrderItem, Product, ProductImage, User, WishlistItem, app, get_db, optional_user, require_user
 
 
 class CheckoutIntegrationTests(unittest.TestCase):
@@ -181,6 +181,81 @@ class CheckoutIntegrationTests(unittest.TestCase):
         with self.sessions.begin() as db:
             db.get(Product, 1).active = False
         self.assertEqual(self.client.get("/api/products/1").status_code, 404)
+
+    def test_guest_wishlist_persists_then_syncs_to_customer_and_is_private(self):
+        guest_key = "nxtmall_323e4567-e89b-42d3-a456-426614174000"
+        app.dependency_overrides[optional_user] = lambda: None
+        saved = self.client.put(f"/api/wishlist/1?session_key={guest_key}")
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertTrue(saved.json()["saved"])
+        self.assertEqual(self.client.get(f"/api/wishlist?session_key={guest_key}").json()["productIds"], [1])
+        self.assertEqual(self.client.get(f"/api/wishlist?session_key={guest_key}").json()["productIds"], [1])
+
+        app.dependency_overrides[optional_user] = lambda: self.user
+        self.assertEqual(self.client.get(f"/api/wishlist?session_key={guest_key}").json()["productIds"], [])
+        synced = self.client.post(f"/api/wishlist/sync?session_key={guest_key}")
+        self.assertEqual(synced.status_code, 200, synced.text)
+        self.assertEqual(synced.json()["productIds"], [1])
+        self.assertEqual(self.client.get(f"/api/wishlist?session_key={guest_key}").json()["productIds"], [1])
+
+        app.dependency_overrides[optional_user] = lambda: SimpleNamespace(id=2, email="other@example.test", role="customer")
+        self.assertEqual(self.client.get(f"/api/wishlist?session_key={guest_key}").json()["productIds"], [])
+        app.dependency_overrides[optional_user] = lambda: None
+        self.assertEqual(self.client.get(f"/api/wishlist?session_key={guest_key}").json()["productIds"], [])
+        app.dependency_overrides[optional_user] = lambda: self.user
+        self.assertEqual(self.client.get(f"/api/wishlist?session_key={guest_key}").json()["productIds"], [1])
+
+    def test_wishlist_sync_deduplicates_guest_and_account_entries(self):
+        guest_key = "nxtmall_423e4567-e89b-42d3-a456-426614174000"
+        app.dependency_overrides[optional_user] = lambda: None
+        self.assertTrue(self.client.put(f"/api/wishlist/1?session_key={guest_key}").json()["saved"])
+        with self.sessions.begin() as db:
+            db.add(WishlistItem(user_id=1, product_id=1))
+
+        synced = self.client.post(f"/api/wishlist/sync?session_key={guest_key}")
+        self.assertEqual(synced.status_code, 200, synced.text)
+        self.assertEqual(synced.json()["productIds"], [1])
+        self.assertEqual(self.db_scalar(select(func.count()).select_from(WishlistItem).where(WishlistItem.user_id == 1, WishlistItem.product_id == 1)), 1)
+        self.assertEqual(self.db_scalar(select(func.count()).select_from(WishlistItem).where(WishlistItem.session_key == guest_key)), 0)
+
+    def test_unavailable_wishlist_items_are_reported_and_can_be_removed(self):
+        guest_key = "nxtmall_523e4567-e89b-42d3-a456-426614174000"
+        app.dependency_overrides[optional_user] = lambda: None
+        self.assertTrue(self.client.put(f"/api/wishlist/1?session_key={guest_key}").json()["saved"])
+        with self.sessions.begin() as db:
+            db.get(Product, 1).active = False
+        wishlist = self.client.get(f"/api/wishlist?session_key={guest_key}").json()
+        self.assertEqual(wishlist["productIds"], [1])
+        self.assertEqual(wishlist["unavailableProductIds"], [1])
+        self.assertFalse(self.client.put(f"/api/wishlist/1?session_key={guest_key}").json()["saved"])
+        self.assertEqual(self.client.put(f"/api/wishlist/1?session_key={guest_key}").status_code, 404)
+
+    def test_product_discovery_filters_sorting_pagination_and_suggestions(self):
+        with self.sessions.begin() as db:
+            category = db.scalar(select(Category).where(Category.name == "Checkout"))
+            db.add_all([
+                Product(id=2, name="Alpha Jacket", category_id=category.id, description="Stored catalog item", price=Decimal("100.00"), old_price=Decimal("150.00"), rating="4.9", reviews="12", discount="33%", image="/alpha.png", stock=4, active=True),
+                Product(id=3, name="Beta Shoes", category_id=category.id, description="Stored catalog item", price=Decimal("250.00"), old_price=Decimal("250.00"), rating="3.5", reviews="4", discount=None, image="/beta.png", stock=0, active=True),
+                Product(id=4, name="Gamma Shirt", category_id=category.id, description="Stored catalog item", price=Decimal("400.00"), old_price=Decimal("500.00"), rating="4.1", reviews="8", discount="20%", image="/gamma.png", stock=3, active=True),
+            ])
+
+        first_page = self.client.get("/api/products?category=Checkout&min_price=100&max_price=400&available=true&discounted=true&sort=price_asc&limit=1&offset=0")
+        self.assertEqual(first_page.status_code, 200, first_page.text)
+        self.assertEqual(first_page.headers["X-Total-Count"], "2")
+        self.assertEqual(first_page.json()[0]["name"], "Alpha Jacket")
+        next_page = self.client.get("/api/products?category=Checkout&min_price=100&max_price=400&available=true&discounted=true&sort=price_asc&limit=1&offset=1")
+        self.assertEqual(next_page.json()[0]["name"], "Gamma Shirt")
+        self.assertEqual(self.client.get("/api/products?sort=price_desc&limit=10").json()[0]["name"], "Checkout product")
+        self.assertEqual(self.client.get("/api/products?sort=newest&limit=10").json()[0]["name"], "Gamma Shirt")
+        self.assertEqual(self.client.get("/api/products?sort=top_rated&limit=10").json()[0]["name"], "Alpha Jacket")
+        name_matches = self.client.get("/api/products?q=beta&limit=10")
+        self.assertEqual([item["name"] for item in name_matches.json()], ["Beta Shoes"])
+        category_matches = self.client.get("/api/products?q=check&limit=10")
+        self.assertEqual(category_matches.headers["X-Total-Count"], "4")
+        suggestions = self.client.get("/api/products/suggestions?q=alpha")
+        self.assertEqual(suggestions.status_code, 200, suggestions.text)
+        self.assertIn({"label": "Alpha Jacket", "type": "product"}, suggestions.json())
+        self.assertEqual(self.client.get("/api/products?min_price=300&max_price=100").status_code, 422)
 
     def test_checkout_uses_saved_address_snapshot_and_rejects_other_users_address(self):
         with self.sessions.begin() as db:

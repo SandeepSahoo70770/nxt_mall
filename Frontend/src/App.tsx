@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import brandMark from './assets/nxt-mark.png'
 import AuthPage from './AuthPage'
@@ -20,12 +20,12 @@ type Product = {
   discount?: string
   image: string
   images?: string[]
-  stock?: number
 }
 
 type Category = { id: number; name: string; image: string }
 type HeroSlide = { eyebrow: string; lineOne: string; lineTwo: string; highlight: string; description: string; image: string; alt: string }
 type CartLine = { product: Product; quantity: number }
+type ProductSuggestion = { label: string; type: 'product' | 'category' }
 
 function ProductDetailPage({ productId }: { productId: string }) {
   const [product, setProduct] = useState<(Product & { stock: number }) | null>(null)
@@ -87,7 +87,7 @@ function ProductDetailPage({ productId }: { productId: string }) {
     setNotice('')
     try {
       const response = await fetch(`${apiBase}/api/cart?${sessionQuery()}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ product_id: product.id, quantity }),
       })
       if (!response.ok) {
@@ -208,6 +208,16 @@ function Storefront() {
   const [catalogError, setCatalogError] = useState('')
   const [activeCategory, setActiveCategory] = useState('All products')
   const [query, setQuery] = useState('')
+  const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [suggestions, setSuggestions] = useState<ProductSuggestion[]>([])
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false)
+  const [minPrice, setMinPrice] = useState('')
+  const [maxPrice, setMaxPrice] = useState('')
+  const [availability, setAvailability] = useState<'all' | 'available' | 'unavailable'>('all')
+  const [discountedOnly, setDiscountedOnly] = useState(false)
+  const [page, setPage] = useState(1)
+  const [pageSize] = useState(12)
+  const [resultCount, setResultCount] = useState(0)
   const [cartOpen, setCartOpen] = useState(false)
   const [mobileNav, setMobileNav] = useState(false)
   const [subscribed, setSubscribed] = useState(false)
@@ -215,6 +225,7 @@ function Storefront() {
   const [heroIndex, setHeroIndex] = useState(0)
   const [showAllProducts, setShowAllProducts] = useState(false)
   const [wishlist, setWishlist] = useState<Set<number>>(new Set())
+  const [unavailableWishlistCount, setUnavailableWishlistCount] = useState(0)
   const [wishlistView, setWishlistView] = useState(false)
   const [productGalleryIndexes, setProductGalleryIndexes] = useState<Record<number, number>>({})
 
@@ -222,29 +233,27 @@ function Storefront() {
     let active = true
     const load = async () => {
       try {
-        const [productResponse, categoryResponse, slideResponse, cartResponse, wishlistResponse] = await Promise.all([
-          fetch(`${apiBase}/api/products`),
+        const [categoryResponse, slideResponse, cartResponse, wishlistResponse] = await Promise.all([
           fetch(`${apiBase}/api/categories`),
           fetch(`${apiBase}/api/hero-slides`),
-          fetch(`${apiBase}/api/cart?${sessionQuery()}`, { headers: authHeaders() }),
+          fetch(`${apiBase}/api/cart?${sessionQuery()}`),
           fetch(`${apiBase}/api/wishlist?${sessionQuery()}`, { headers: authHeaders() }),
         ])
-        if (![productResponse, categoryResponse, slideResponse, cartResponse, wishlistResponse].every((response) => response.ok)) {
+        if (![categoryResponse, slideResponse, cartResponse, wishlistResponse].every((response) => response.ok)) {
           throw new Error('Could not load storefront data from the database.')
         }
-        const [productData, categoryData, slideData, cartData, wishlistData] = await Promise.all([
-          productResponse.json() as Promise<Product[]>,
+        const [categoryData, slideData, cartData, wishlistData] = await Promise.all([
           categoryResponse.json() as Promise<Category[]>,
           slideResponse.json() as Promise<HeroSlide[]>,
           cartResponse.json() as Promise<{ items: CartLine[] }>,
-          wishlistResponse.json() as Promise<{ productIds: number[] }>,
+          wishlistResponse.json() as Promise<{ productIds: number[]; unavailableProductIds?: number[] }>,
         ])
         if (!active) return
-        setProducts(productData)
         setCategories(categoryData)
         setHeroSlides(slideData)
         setCart(cartData.items)
         setWishlist(new Set(wishlistData.productIds))
+        setUnavailableWishlistCount(wishlistData.unavailableProductIds?.length || 0)
       } catch (error) {
         if (active) setCatalogError(error instanceof Error ? error.message : 'Could not connect to the storefront database.')
       } finally {
@@ -252,25 +261,55 @@ function Storefront() {
       }
     }
     void load()
-    const refreshProducts = async () => {
-      try {
-        const response = await fetch(`${apiBase}/api/products`)
-        if (!response.ok) return
-        const productData = await response.json() as Product[]
-        if (active) setProducts(productData)
-      } catch {
-        // Keep the last successfully loaded catalog if a background refresh fails.
-      }
-    }
-    const refreshWhenVisible = () => { if (document.visibilityState === 'visible') void refreshProducts() }
-    window.addEventListener('focus', refreshProducts)
-    document.addEventListener('visibilitychange', refreshWhenVisible)
     return () => {
       active = false
-      window.removeEventListener('focus', refreshProducts)
-      document.removeEventListener('visibilitychange', refreshWhenVisible)
     }
   }, [])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 280)
+    return () => window.clearTimeout(timer)
+  }, [query])
+
+  useEffect(() => {
+    let active = true
+    const params = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize), sort: sort === 'Price: low to high' ? 'price_asc' : sort === 'Price: high to low' ? 'price_desc' : sort === 'Top rated' ? 'top_rated' : sort === 'Newest' ? 'newest' : 'featured' })
+    if (activeCategory !== 'All products') params.set('category', activeCategory)
+    if (debouncedQuery) params.set('q', debouncedQuery)
+    if (minPrice) params.set('min_price', minPrice)
+    if (maxPrice) params.set('max_price', maxPrice)
+    if (availability !== 'all') params.set('available', availability === 'available' ? 'true' : 'false')
+    if (discountedOnly) params.set('discounted', 'true')
+    const timer = window.setTimeout(() => {
+      if (!active) return
+      setCatalogLoading(true)
+      setCatalogError('')
+      void fetch(`${apiBase}/api/products?${params}`)
+        .then(async (response) => {
+          if (!response.ok) {
+            const body = await response.json().catch(() => null) as { detail?: string } | null
+            throw new Error(body?.detail || 'Products could not be loaded.')
+          }
+          const data = await response.json() as Product[]
+          if (!active) return
+          setProducts(data)
+          setResultCount(Number(response.headers.get('X-Total-Count') || data.length))
+        })
+        .catch((error: unknown) => { if (active) { setProducts([]); setResultCount(0); setCatalogError(error instanceof Error ? error.message : 'Products could not be loaded.') } })
+        .finally(() => { if (active) setCatalogLoading(false) })
+    }, 0)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [activeCategory, availability, debouncedQuery, discountedOnly, maxPrice, minPrice, page, pageSize, sort])
+
+  useEffect(() => {
+    let active = true
+    if (debouncedQuery.length < 2) return () => { active = false }
+    void fetch(`${apiBase}/api/products/suggestions?q=${encodeURIComponent(debouncedQuery)}`)
+      .then(async (response) => response.ok ? await response.json() as ProductSuggestion[] : [])
+      .then((data) => { if (active) setSuggestions(data) })
+      .catch(() => { if (active) setSuggestions([]) })
+    return () => { active = false }
+  }, [debouncedQuery])
 
   useEffect(() => {
     const token = localStorage.getItem('nxtmall_access_token')
@@ -297,22 +336,11 @@ function Storefront() {
 
   const cartCount = cart.reduce((count, item) => count + item.quantity, 0)
 
-  const filteredProducts = useMemo(() => {
-    let result = products.filter((product) =>
-      (activeCategory === 'All products' || product.category === activeCategory) &&
-      product.name.toLowerCase().includes(query.toLowerCase()),
-    )
-    if (wishlistView) result = result.filter((product) => wishlist.has(product.id))
-    if (sort === 'Price: low to high') result = [...result].sort((a, b) => a.price - b.price)
-    if (sort === 'Top rated') result = [...result].sort((a, b) => Number(b.rating) - Number(a.rating))
-    return result
-  }, [activeCategory, query, sort, wishlist, wishlistView])
-
-  const visibleProducts = activeCategory === 'All products' && !query && !showAllProducts && !wishlistView
-    ? filteredProducts.slice(0, 4)
-    : filteredProducts
+  const visibleProducts = wishlistView ? products.filter((product) => wishlist.has(product.id)) : !showAllProducts && !debouncedQuery && activeCategory === 'All products' && !minPrice && !maxPrice && availability === 'all' && !discountedOnly ? products.slice(0, 4) : products
+  const totalPages = Math.max(1, Math.ceil(resultCount / pageSize))
 
   const selectCategory = (category: string) => {
+    setPage(1)
     setActiveCategory(category)
     setShowAllProducts(category !== 'All products')
     setWishlistView(false)
@@ -324,8 +352,12 @@ function Storefront() {
     event.preventDefault()
     setShowAllProducts(true)
     setWishlistView(false)
+    setPage(1)
+    setSuggestionsOpen(false)
     document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' })
   }
+
+  const clearSearch = () => { setQuery(''); setDebouncedQuery(''); setSuggestions([]); setSuggestionsOpen(false); setPage(1) }
 
   const toggleWishlist = async (id: number) => {
     try {
@@ -346,7 +378,7 @@ function Storefront() {
   const addToCart = async (id: number) => {
     try {
       const response = await fetch(`${apiBase}/api/cart?${sessionQuery()}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() }, body: JSON.stringify({ product_id: id, quantity: 1 }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ product_id: id, quantity: 1 }),
       })
       if (!response.ok) throw new Error('Could not add this product to your cart.')
       const result = await response.json() as { items: CartLine[] }
@@ -358,24 +390,10 @@ function Storefront() {
 
   const removeFromCart = async (id: number) => {
     try {
-      const response = await fetch(`${apiBase}/api/cart/${id}?${sessionQuery()}`, { method: 'DELETE', headers: authHeaders() })
+      const response = await fetch(`${apiBase}/api/cart/${id}?${sessionQuery()}`, { method: 'DELETE' })
       if (!response.ok) throw new Error('Could not update your cart.')
       const result = await response.json() as { items: CartLine[] }
       setCart(result.items)
-    } catch (error) {
-      setCatalogError(error instanceof Error ? error.message : 'Could not update your cart.')
-    }
-  }
-
-  const updateCartQuantity = async (id: number, quantity: number) => {
-    try {
-      const response = await fetch(`${apiBase}/api/cart/${id}?${sessionQuery()}`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json', ...authHeaders() }, body: JSON.stringify({ quantity }),
-      })
-      const result = await response.json() as { detail?: string; items?: CartLine[] }
-      if (!response.ok || !result.items) throw new Error(result.detail || 'Could not update your cart.')
-      setCart(result.items)
-      setCatalogError('')
     } catch (error) {
       setCatalogError(error instanceof Error ? error.message : 'Could not update your cart.')
     }
@@ -398,13 +416,13 @@ function Storefront() {
     localStorage.removeItem('nxtmall_user')
     setCurrentUser(null)
     setProfileOpen(false)
-    void Promise.all([
-      fetch(`${apiBase}/api/cart?${sessionQuery()}`),
-      fetch(`${apiBase}/api/wishlist?${sessionQuery()}`),
-    ]).then(async ([cartResponse, wishlistResponse]) => {
-      if (cartResponse.ok) setCart((await cartResponse.json() as { items: CartLine[] }).items)
-      if (wishlistResponse.ok) setWishlist(new Set((await wishlistResponse.json() as { productIds: number[] }).productIds))
-    }).catch(() => { setCart([]); setWishlist(new Set()) })
+    void fetch(`${apiBase}/api/wishlist?${sessionQuery()}`).then(async (response) => {
+      if (response.ok) {
+        const data = await response.json() as { productIds: number[]; unavailableProductIds?: number[] }
+        setWishlist(new Set(data.productIds))
+        setUnavailableWishlistCount(data.unavailableProductIds?.length || 0)
+      }
+    }).catch(() => { setWishlist(new Set()); setUnavailableWishlistCount(0) })
   }
 
   const hero = heroSlides[heroIndex]
@@ -418,10 +436,12 @@ function Storefront() {
             <img src={brandMark} alt="" />
             <span><strong><b>NxT</b> Mall</strong><small>Shop Smarter. Live Better.</small></span>
           </a>
-          <form className="header-search" onSubmit={submitSearch}>
+          <form className="header-search search-shell" onSubmit={submitSearch} role="search">
             <Icon name="search" size={18} />
-            <input aria-label="Search products and brands" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search for products, brands and more..." />
+            <input aria-label="Search products and categories" aria-expanded={suggestionsOpen && query.trim().length >= 2 && suggestions.length > 0} aria-controls="product-search-suggestions" autoComplete="off" value={query} onFocus={() => setSuggestionsOpen(true)} onKeyDown={(event) => { if (event.key === 'Escape') setSuggestionsOpen(false) }} onChange={(event) => { setQuery(event.target.value); setSuggestions([]); setShowAllProducts(true); setWishlistView(false); setPage(1); setSuggestionsOpen(true) }} placeholder="Search products and categories..." />
+            {query && <button className="search-clear" type="button" onClick={clearSearch} aria-label="Clear search">×</button>}
             <button type="submit">Search <Icon name="search" size={16} /></button>
+            {suggestionsOpen && query.trim().length >= 2 && suggestions.length > 0 && <div className="search-suggestions" id="product-search-suggestions" role="listbox" aria-label="Search suggestions">{suggestions.map((suggestion) => <button type="button" role="option" aria-selected="false" key={`${suggestion.type}-${suggestion.label}`} onMouseDown={(event) => event.preventDefault()} onClick={() => { setQuery(suggestion.label); setDebouncedQuery(suggestion.label); setShowAllProducts(true); setWishlistView(false); setPage(1); setSuggestionsOpen(false) }}><span>{suggestion.label}</span><small>{suggestion.type}</small></button>)}</div>}
           </form>
           <div className="header-actions">
             {currentUser
@@ -475,9 +495,18 @@ function Storefront() {
 
         <section className="featured-section page-container" id="shop">
           <div className="featured-heading">
-            <div><div className="eyebrow">FEATURED PRODUCTS</div><h2>{wishlistView ? 'Your Wishlist' : activeCategory === 'All products' ? 'Best Deals Just for You' : activeCategory}</h2><p>Top picks. Great prices. Unbeatable quality.</p></div>
-            <div className="featured-actions"><label className="sort-control"><span>Sort by</span><select aria-label="Sort products" value={sort} onChange={(event) => { setSort(event.target.value); setShowAllProducts(true) }}><option>Featured</option><option>Price: low to high</option><option>Top rated</option></select><Icon name="chevron" size={13} /></label><button className="view-all" onClick={() => { setShowAllProducts(true); setWishlistView(false) }}>View All <Icon name="arrow" size={16} /></button></div>
+            <div><div className="eyebrow">FEATURED PRODUCTS</div><h2>{wishlistView ? 'Your Wishlist' : activeCategory === 'All products' ? 'Best Deals Just for You' : activeCategory}</h2><p>{wishlistView && unavailableWishlistCount ? `${unavailableWishlistCount} saved ${unavailableWishlistCount === 1 ? 'product is' : 'products are'} currently unavailable and hidden from the active catalog.` : 'Top picks. Great prices. Unbeatable quality.'}</p></div>
+            <div className="featured-actions"><label className="sort-control"><span>Sort by</span><select aria-label="Sort products" value={sort} onChange={(event) => { setSort(event.target.value); setShowAllProducts(true); setPage(1) }}><option value="Featured">Featured</option><option value="Price: low to high">Price: low to high</option><option value="Price: high to low">Price: high to low</option><option value="Top rated">Highest rated</option><option value="Newest">Newest</option></select><Icon name="chevron" size={13} /></label><button className="view-all" onClick={() => { setShowAllProducts(true); setWishlistView(false); setPage(1) }}>View All <Icon name="arrow" size={16} /></button></div>
           </div>
+          <div className="discovery-controls" aria-label="Filter products">
+            <label>Category<select value={activeCategory} onChange={(event) => selectCategory(event.target.value)}><option>All products</option>{categories.map((category) => <option key={category.id} value={category.name}>{category.name}</option>)}</select></label>
+            <label>Min price<input inputMode="decimal" type="number" min="0" step="1" value={minPrice} onChange={(event) => { setMinPrice(event.target.value); setPage(1); setShowAllProducts(true) }} placeholder="₹ 0" /></label>
+            <label>Max price<input inputMode="decimal" type="number" min="0" step="1" value={maxPrice} onChange={(event) => { setMaxPrice(event.target.value); setPage(1); setShowAllProducts(true) }} placeholder="No limit" /></label>
+            <label>Availability<select value={availability} onChange={(event) => { setAvailability(event.target.value as 'all' | 'available' | 'unavailable'); setPage(1); setShowAllProducts(true) }}><option value="all">All products</option><option value="available">In stock</option><option value="unavailable">Out of stock</option></select></label>
+            <label className="discovery-checkbox"><input type="checkbox" checked={discountedOnly} onChange={(event) => { setDiscountedOnly(event.target.checked); setPage(1); setShowAllProducts(true) }} /> Discounted</label>
+            {(minPrice || maxPrice || availability !== 'all' || discountedOnly || activeCategory !== 'All products') && <button className="clear-filters" type="button" onClick={() => { setMinPrice(''); setMaxPrice(''); setAvailability('all'); setDiscountedOnly(false); setActiveCategory('All products'); setPage(1) }}>Clear filters</button>}
+          </div>
+          <p className="discovery-count" role="status">{catalogLoading ? 'Updating results…' : `${resultCount} ${resultCount === 1 ? 'product' : 'products'} found`}</p>
           <div className="featured-layout">
             <a className="limited-offer" id="offer" href="#shop" onClick={() => { setShowAllProducts(true); setActiveCategory('All products') }} aria-label="Shop the limited time offer, up to 50 percent off"><img src="/nxt-design/promo-limited-50.png" alt="Limited Time Offer: Up to 50% OFF on top brands. Shop Now." /></a>
             <div className="product-grid">
@@ -493,9 +522,10 @@ function Storefront() {
                   <button className="add-to-cart" onClick={() => void addToCart(product.id)}><Icon name="cart" size={16} /> Add to Cart</button>
                 </article>
               })}
-              {!catalogLoading && !catalogError && visibleProducts.length === 0 && <div className="empty-results"><strong>{wishlistView ? 'Your wishlist is empty.' : 'No products found.'}</strong><span>Try another category or search.</span><button onClick={() => { setQuery(''); setActiveCategory('All products'); setWishlistView(false); setShowAllProducts(false) }}>Show featured products</button></div>}
+              {!catalogLoading && !catalogError && visibleProducts.length === 0 && <div className="empty-results"><strong>{wishlistView ? 'Your wishlist is empty.' : 'No products found.'}</strong><span>Try a different search or adjust your filters.</span><button onClick={() => { clearSearch(); setMinPrice(''); setMaxPrice(''); setAvailability('all'); setDiscountedOnly(false); setActiveCategory('All products'); setWishlistView(false); setShowAllProducts(false); setPage(1) }}>Clear search and filters</button></div>}
             </div>
           </div>
+          {!catalogLoading && !catalogError && !wishlistView && resultCount > pageSize && <nav className="discovery-pagination" aria-label="Product pages"><button type="button" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1}>Previous</button><span>Page {page} of {totalPages}</span><button type="button" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages}>Next</button></nav>}
         </section>
 
         <section className="wide-promo page-container"><a href="#shop" aria-label="Shop deals: up to 60 percent off"><img src="/nxt-design/promo-60.png" alt="Big Savings, Bigger Smiles. Up to 60% off on fashion, electronics and more. Shop Deals." loading="lazy" /></a></section>
@@ -514,7 +544,7 @@ function Storefront() {
         <div className="footer-bottom page-container"><span>© 2025 NxT Mall. All rights reserved.</span><span><a href="#footer">Privacy Policy</a><i /> <a href="#footer">Terms & Conditions</a></span></div>
       </footer>
 
-      {cartOpen && <div className="overlay" role="presentation" onClick={() => setCartOpen(false)}><aside className="cart-drawer" role="dialog" aria-modal="true" aria-label="Your shopping cart" onClick={(event) => event.stopPropagation()}><div className="drawer-heading"><div><span className="eyebrow">YOUR BAG</span><h2>Shopping Cart <small>({cartCount})</small></h2></div><button className="drawer-close" onClick={() => setCartOpen(false)} aria-label="Close cart"><Icon name="close" /></button></div>{cartCount === 0 ? <div className="cart-empty"><span className="empty-cart-icon"><Icon name="cart" size={28} /></span><strong>Your cart is empty</strong><p>Find something lovely for your everyday.</p><button className="drawer-shop" onClick={() => { setCartOpen(false); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }}>Continue Shopping <Icon name="arrow" size={16} /></button></div> : <div className="cart-filled">{catalogError && <p className="cart-error" role="alert">{catalogError}</p>}{cart.map(({ product, quantity }) => <div className="cart-feedback" key={product.id}><span>{product.name}</span><div className="cart-line-quantity"><button onClick={() => void updateCartQuantity(product.id, quantity - 1)} disabled={quantity <= 1} aria-label={`Decrease ${product.name} quantity`}>−</button><output>{quantity}</output><button onClick={() => void updateCartQuantity(product.id, quantity + 1)} disabled={quantity >= (product.stock ?? 99)} aria-label={`Increase ${product.name} quantity`}>+</button></div><strong>{formatINR(product.price * quantity)}</strong><button onClick={() => void removeFromCart(product.id)} aria-label={`Remove ${product.name} from cart`}>Remove</button></div>)}<div className="cart-total"><span>Subtotal</span><strong>{formatINR(cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0))}</strong></div><a className="drawer-shop" href="/checkout">Proceed to checkout <Icon name="arrow" size={16} /></a><button className="cart-continue" onClick={() => setCartOpen(false)}>Continue Shopping</button></div>}<div className="drawer-note"><Icon name="shield" size={16} /> Secure checkout with trusted payment methods</div></aside></div>}
+      {cartOpen && <div className="overlay" role="presentation" onClick={() => setCartOpen(false)}><aside className="cart-drawer" role="dialog" aria-modal="true" aria-label="Your shopping cart" onClick={(event) => event.stopPropagation()}><div className="drawer-heading"><div><span className="eyebrow">YOUR BAG</span><h2>Shopping Cart <small>({cartCount})</small></h2></div><button className="drawer-close" onClick={() => setCartOpen(false)} aria-label="Close cart"><Icon name="close" /></button></div>{cartCount === 0 ? <div className="cart-empty"><span className="empty-cart-icon"><Icon name="cart" size={28} /></span><strong>Your cart is empty</strong><p>Find something lovely for your everyday.</p><button className="drawer-shop" onClick={() => { setCartOpen(false); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }}>Continue Shopping <Icon name="arrow" size={16} /></button></div> : <div className="cart-filled">{cart.map(({ product, quantity }) => <div className="cart-feedback" key={product.id}><span>{product.name} × {quantity}</span><strong>{formatINR(product.price * quantity)}</strong><button onClick={() => void removeFromCart(product.id)} aria-label={`Remove ${product.name} from cart`}>Remove</button></div>)}<div className="cart-total"><span>Subtotal</span><strong>{formatINR(cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0))}</strong></div><a className="drawer-shop" href="/checkout">Proceed to checkout <Icon name="arrow" size={16} /></a><button className="cart-continue" onClick={() => setCartOpen(false)}>Continue Shopping</button></div>}<div className="drawer-note"><Icon name="shield" size={16} /> Secure checkout with trusted payment methods</div></aside></div>}
     </div>
   )
 }

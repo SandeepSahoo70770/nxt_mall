@@ -17,14 +17,14 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 import jwt
 from pwdlib import PasswordHash
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, create_engine, func, select
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Integer, Numeric, String, Text, UniqueConstraint, cast, create_engine, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, selectinload, sessionmaker
@@ -102,9 +102,14 @@ class CartItem(Base):
 
 class WishlistItem(Base):
     __tablename__ = "wishlist_items"
-    __table_args__ = (UniqueConstraint("session_key", "product_id"),)
+    __table_args__ = (
+        UniqueConstraint("session_key", "product_id"),
+        UniqueConstraint("user_id", "product_id", name="uq_wishlist_items_user_product"),
+        CheckConstraint("(user_id IS NOT NULL AND session_key IS NULL) OR (user_id IS NULL AND session_key IS NOT NULL)", name="ck_wishlist_items_single_owner"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
-    session_key: Mapped[str] = mapped_column(String(80), index=True)
+    session_key: Mapped[str | None] = mapped_column(String(80), index=True, nullable=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"))
 
 
@@ -316,6 +321,7 @@ if not 1 <= JWT_EXPIRE_MINUTES <= 1440:
     raise RuntimeError("JWT_EXPIRE_MINUTES must be between 1 and 1440")
 password_hasher = PasswordHash.recommended()
 bearer_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+optional_bearer_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 
 
 class Credentials(BaseModel):
@@ -338,6 +344,19 @@ def issue_token(user: User) -> str:
 
 
 def require_user(token: str = Depends(bearer_scheme), db: Session = Depends(get_db)) -> User:
+    try:
+        claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        user = db.get(User, int(claims["sub"]))
+    except (jwt.InvalidTokenError, KeyError, TypeError, ValueError):
+        raise HTTPException(401, "Invalid or expired token", headers={"WWW-Authenticate": "Bearer"})
+    if user is None or not user.is_active:
+        raise HTTPException(401, "User is unavailable", headers={"WWW-Authenticate": "Bearer"})
+    return user
+
+
+def optional_user(token: str | None = Depends(optional_bearer_scheme), db: Session = Depends(get_db)) -> User | None:
+    if token is None:
+        return None
     try:
         claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
         user = db.get(User, int(claims["sub"]))
@@ -834,19 +853,76 @@ def list_categories(db: Session = Depends(get_db)):
 
 
 @app.get("/api/products")
-def list_products(category: str | None = None, q: str | None = None, sort: str = "featured", limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0), db: Session = Depends(get_db)):
+def list_products(
+    response: Response,
+    category: str | None = Query(default=None, max_length=100),
+    q: str | None = Query(default=None, max_length=180),
+    sort: str = Query(default="featured", pattern="^(featured|price_asc|price_desc|top_rated|newest)$"),
+    min_price: Decimal | None = Query(default=None, ge=0),
+    max_price: Decimal | None = Query(default=None, ge=0),
+    available: bool | None = None,
+    discounted: bool | None = None,
+    limit: int = Query(24, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise HTTPException(422, "Minimum price cannot exceed maximum price")
     stmt = select(Product).join(Category).where(Product.active.is_(True))
     if category:
         stmt = stmt.where(Category.name == category)
     if q:
-        stmt = stmt.where(Product.name.ilike(f"%{q}%"))
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(or_(Product.name.ilike(pattern), Category.name.ilike(pattern)))
+    if min_price is not None:
+        stmt = stmt.where(Product.price >= min_price)
+    if max_price is not None:
+        stmt = stmt.where(Product.price <= max_price)
+    if available is True:
+        stmt = stmt.where(Product.stock > 0)
+    elif available is False:
+        stmt = stmt.where(Product.stock <= 0)
+    if discounted is True:
+        stmt = stmt.where(Product.discount.is_not(None), Product.discount != "")
+    elif discounted is False:
+        stmt = stmt.where(or_(Product.discount.is_(None), Product.discount == ""))
+    total = db.scalar(select(func.count(Product.id)).select_from(Product).join(Category).where(*stmt._where_criteria)) or 0
     if sort == "price_asc":
-        stmt = stmt.order_by(Product.price)
+        stmt = stmt.order_by(Product.price.asc(), Product.id.asc())
+    elif sort == "price_desc":
+        stmt = stmt.order_by(Product.price.desc(), Product.id.desc())
     elif sort == "top_rated":
-        stmt = stmt.order_by(Product.rating.desc())
+        stmt = stmt.order_by(cast(Product.rating, Float).desc(), Product.id.desc())
+    elif sort == "newest":
+        stmt = stmt.order_by(Product.id.desc())
     else:
-        stmt = stmt.order_by(Product.id)
+        stmt = stmt.order_by(Product.id.asc())
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["Access-Control-Expose-Headers"] = "X-Total-Count"
     return [product_json(p) for p in db.scalars(stmt.offset(offset).limit(limit)).all()]
+
+
+@app.get("/api/products/suggestions")
+def product_suggestions(q: str = Query(min_length=2, max_length=100), limit: int = Query(default=8, ge=1, le=12), db: Session = Depends(get_db)):
+    pattern = f"%{q.strip()}%"
+    matches = db.execute(
+        select(Product.name, Category.name.label("category"))
+        .join(Category)
+        .where(Product.active.is_(True), or_(Product.name.ilike(pattern), Category.name.ilike(pattern)))
+        .order_by(Product.name.asc())
+        .limit(limit * 4)
+    ).all()
+    suggestions: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for name, category_name in matches:
+        for label, kind in ((name, "product"), (category_name, "category")):
+            key = (kind, label.casefold())
+            if q.casefold() in label.casefold() and key not in seen:
+                seen.add(key)
+                suggestions.append({"label": label, "type": kind})
+                if len(suggestions) == limit:
+                    return suggestions
+    return suggestions
 
 
 @app.get("/api/products/{product_id}")
@@ -981,25 +1057,55 @@ def remove_cart_item(product_id: int, session_key: SessionKey, db: Session = Dep
     return get_cart(session_key, db)
 
 
+def wishlist_owner_filter(session_key: str, user: User | None):
+    if user is not None:
+        return WishlistItem.user_id == user.id
+    return WishlistItem.user_id.is_(None) & (WishlistItem.session_key == session_key)
+
+
 @app.get("/api/wishlist")
-def get_wishlist(session_key: SessionKey, db: Session = Depends(get_db)):
-    ids = db.scalars(select(WishlistItem.product_id).where(WishlistItem.session_key == session_key)).all()
-    return {"productIds": ids}
+def get_wishlist(session_key: SessionKey, user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    ids = db.scalars(select(WishlistItem.product_id).where(wishlist_owner_filter(session_key, user))).all()
+    if not ids:
+        return {"productIds": [], "unavailableProductIds": []}
+    available = set(db.scalars(select(Product.id).where(Product.id.in_(ids), Product.active.is_(True))).all())
+    return {"productIds": ids, "unavailableProductIds": [product_id for product_id in ids if product_id not in available]}
 
 
 @app.put("/api/wishlist/{product_id}")
-def toggle_wishlist(product_id: int, session_key: SessionKey, db: Session = Depends(get_db)):
-    if not db.get(Product, product_id):
-        raise HTTPException(404, "Product not found")
-    item = db.scalar(select(WishlistItem).where(WishlistItem.session_key == session_key, WishlistItem.product_id == product_id))
+def toggle_wishlist(product_id: int, session_key: SessionKey, user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    product = db.scalar(select(Product).where(Product.id == product_id).with_for_update())
+    item = db.scalar(select(WishlistItem).where(wishlist_owner_filter(session_key, user), WishlistItem.product_id == product_id).with_for_update())
     if item:
         db.delete(item)
         saved = False
     else:
-        db.add(WishlistItem(session_key=session_key, product_id=product_id))
+        if not product or not product.active:
+            raise HTTPException(404, "Product is unavailable")
+        db.add(WishlistItem(session_key=session_key if user is None else None, user_id=user.id if user else None, product_id=product_id))
         saved = True
     db.commit()
     return {"productId": product_id, "saved": saved}
+
+
+@app.post("/api/wishlist/sync")
+def sync_guest_wishlist(session_key: SessionKey, user: User = Depends(require_user), db: Session = Depends(get_db)):
+    try:
+        db.scalar(select(User).where(User.id == user.id).with_for_update())
+        guest_items = db.scalars(select(WishlistItem).where(WishlistItem.user_id.is_(None), WishlistItem.session_key == session_key).order_by(WishlistItem.product_id).with_for_update()).all()
+        account_ids = set(db.scalars(select(WishlistItem.product_id).where(WishlistItem.user_id == user.id).with_for_update()).all())
+        for item in guest_items:
+            if item.product_id in account_ids:
+                db.delete(item)
+            else:
+                item.user_id = user.id
+                item.session_key = None
+                account_ids.add(item.product_id)
+        db.commit()
+        return get_wishlist(session_key, user, db)
+    except Exception:
+        db.rollback()
+        raise
 
 @app.post("/api/newsletter", status_code=201)
 def subscribe(payload: SubscribeRequest, db: Session = Depends(get_db)):

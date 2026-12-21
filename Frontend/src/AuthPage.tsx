@@ -19,6 +19,16 @@ export default function AuthPage() {
       const response = await fetch(`${apiBase}/api/auth/${mode === 'signup' ? 'signup' : 'login'}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
       const result = await response.json() as { access_token?: string; detail?: string; user?: unknown }
       if (!response.ok || !result.access_token) throw new Error(result.detail || 'Unable to authenticate.')
+      let sessionKey = localStorage.getItem('nxtmall_session_key')
+      if (!sessionKey) {
+        sessionKey = `nxtmall_${crypto.randomUUID()}`
+        localStorage.setItem('nxtmall_session_key', sessionKey)
+      }
+      const syncResponse = await fetch(`${apiBase}/api/wishlist/sync?session_key=${encodeURIComponent(sessionKey)}`, {
+        method: 'POST', headers: { Authorization: `Bearer ${result.access_token}` },
+      })
+      const syncResult = await syncResponse.json().catch(() => null) as { detail?: string } | null
+      if (!syncResponse.ok) throw new Error(syncResult?.detail || 'Sign-in succeeded, but your guest wishlist could not be synchronized. Your guest wishlist remains saved; try signing in again.')
       localStorage.setItem('nxtmall_access_token', result.access_token)
       if (result.user) localStorage.setItem('nxtmall_user', JSON.stringify(result.user))
       const next = new URLSearchParams(window.location.search).get('next')
