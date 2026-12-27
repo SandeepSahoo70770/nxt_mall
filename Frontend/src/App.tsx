@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import brandMark from './assets/nxt-mark.png'
 import AuthPage from './AuthPage'
@@ -23,6 +23,7 @@ type Product = {
 }
 
 type Category = { id: number; name: string; image: string }
+const requestedDepartments = ['Electronics', 'Fashion', 'Home & Kitchen', 'Beauty', 'Grocery', 'Sports', 'Books']
 type HeroSlide = { eyebrow: string; lineOne: string; lineTwo: string; highlight: string; description: string; image: string; alt: string }
 type CartLine = { product: Product; quantity: number }
 type ProductSuggestion = { label: string; type: 'product' | 'category' }
@@ -192,6 +193,17 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
 }
 
 function Storefront() {
+  const initialUrl = useRef(new URLSearchParams(window.location.search))
+  const restoringUrl = useRef(false)
+  const firstUrlSync = useRef(true)
+  const [urlRevision, setUrlRevision] = useState(0)
+  const initialParams = initialUrl.current
+  const initialMin = initialParams.get('min_price') || ''
+  const initialMax = initialParams.get('max_price') || ''
+  const validInitialPrices = (!initialMin || (/^\d+(?:\.\d{1,2})?$/.test(initialMin) && Number.isFinite(Number(initialMin)))) && (!initialMax || (/^\d+(?:\.\d{1,2})?$/.test(initialMax) && Number.isFinite(Number(initialMax)))) && (!initialMin || !initialMax || Number(initialMin) <= Number(initialMax))
+  const initialPage = Number(initialParams.get('page'))
+  const initialPageSize = Number(initialParams.get('page_size'))
+  const initialSort = ({ featured: 'Featured', price_asc: 'Price: low to high', price_desc: 'Price: high to low', top_rated: 'Top rated', newest: 'Newest' } as Record<string, string>)[initialParams.get('sort') || 'featured'] || 'Featured'
   const [products, setProducts] = useState<Product[]>([])
   const [categories, setCategories] = useState<Category[]>([])
   const [heroSlides, setHeroSlides] = useState<HeroSlide[]>([])
@@ -204,31 +216,63 @@ function Storefront() {
     }
   })
   const [profileOpen, setProfileOpen] = useState(false)
+  const headerRef = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const header = headerRef.current
+    if (!header) return
+    const updateHeaderHeight = () => document.documentElement.style.setProperty('--store-header-height', `${header.offsetHeight}px`)
+    updateHeaderHeight()
+    const observer = new ResizeObserver(updateHeaderHeight)
+    observer.observe(header)
+    return () => {
+      observer.disconnect()
+      document.documentElement.style.removeProperty('--store-header-height')
+    }
+  }, [])
   const [catalogLoading, setCatalogLoading] = useState(true)
   const [catalogError, setCatalogError] = useState('')
-  const [activeCategory, setActiveCategory] = useState('All products')
-  const [query, setQuery] = useState('')
-  const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [activeCategory, setActiveCategory] = useState(initialParams.get('category')?.slice(0, 100) || 'All products')
+  const [query, setQuery] = useState((initialParams.get('search') || '').slice(0, 180))
+  const [debouncedQuery, setDebouncedQuery] = useState((initialParams.get('search') || '').trim().slice(0, 180))
   const [suggestions, setSuggestions] = useState<ProductSuggestion[]>([])
   const [suggestionsOpen, setSuggestionsOpen] = useState(false)
-  const [minPrice, setMinPrice] = useState('')
-  const [maxPrice, setMaxPrice] = useState('')
-  const [availability, setAvailability] = useState<'all' | 'available' | 'unavailable'>('all')
-  const [discountedOnly, setDiscountedOnly] = useState(false)
-  const [page, setPage] = useState(1)
-  const [pageSize] = useState(12)
+  const [minPrice, setMinPrice] = useState(validInitialPrices ? initialMin : '')
+  const [maxPrice, setMaxPrice] = useState(validInitialPrices ? initialMax : '')
+  const [draftMinPrice, setDraftMinPrice] = useState(validInitialPrices ? initialMin : '')
+  const [draftMaxPrice, setDraftMaxPrice] = useState(validInitialPrices ? initialMax : '')
+  const [priceError, setPriceError] = useState('')
+  const [availability, setAvailability] = useState<'all' | 'available' | 'unavailable'>(initialParams.get('availability') === 'in_stock' ? 'available' : initialParams.get('availability') === 'out_of_stock' ? 'unavailable' : 'all')
+  const [discountedOnly, setDiscountedOnly] = useState(initialParams.get('discounted') === 'true')
+  const initialDiscount = initialParams.get('min_discount') || ''
+  const [discountThreshold, setDiscountThreshold] = useState(['10', '30', '50'].includes(initialDiscount) ? initialDiscount : '')
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [filterSections, setFilterSections] = useState({ category: true, price: true, discount: true, availability: true })
+  const filterPanelRef = useRef<HTMLElement>(null)
+  const filterTriggerRef = useRef<HTMLButtonElement>(null)
+  const [page, setPage] = useState(Number.isInteger(initialPage) && initialPage > 0 ? Math.min(initialPage, 100000) : 1)
+  const [pageSize, setPageSize] = useState(Number.isInteger(initialPageSize) && initialPageSize >= 1 && initialPageSize <= 100 ? initialPageSize : 12)
+  const pageSizeRef = useRef(initialPageSize === 12 || (Number.isInteger(initialPageSize) && initialPageSize >= 1 && initialPageSize <= 100))
   const [resultCount, setResultCount] = useState(0)
   const [cartOpen, setCartOpen] = useState(false)
   const [mobileNav, setMobileNav] = useState(false)
   const [moreCategoriesOpen, setMoreCategoriesOpen] = useState(false)
   const [subscribed, setSubscribed] = useState(false)
-  const [sort, setSort] = useState('Featured')
+  const [sort, setSort] = useState(initialSort)
   const [heroIndex, setHeroIndex] = useState(0)
   const [showAllProducts, setShowAllProducts] = useState(false)
   const [wishlist, setWishlist] = useState<Set<number>>(new Set())
   const [unavailableWishlistCount, setUnavailableWishlistCount] = useState(0)
   const [wishlistView, setWishlistView] = useState(false)
   const [productGalleryIndexes, setProductGalleryIndexes] = useState<Record<number, number>>({})
+  const [cardQuantities, setCardQuantities] = useState<Record<number, number>>({})
+  const [addingProducts, setAddingProducts] = useState<Set<number>>(new Set())
+  const [cartNotice, setCartNotice] = useState<{ message: string; error: boolean } | null>(null)
+
+  useEffect(() => {
+    if (!cartNotice) return
+    const timer = window.setTimeout(() => setCartNotice(null), 4500)
+    return () => window.clearTimeout(timer)
+  }, [cartNotice])
 
   useEffect(() => {
     let active = true
@@ -241,6 +285,11 @@ function Storefront() {
       ])
       if (!active) return
       setCategories(categoryData)
+      const requestedCategory = initialParams.get('category')
+      if (requestedCategory && categoryData.length && !categoryData.some(category => category.name === requestedCategory)) {
+        restoringUrl.current = true
+        setActiveCategory('All products')
+      }
       setHeroSlides(slideData)
       setCart(cartData.items)
       setWishlist(new Set(wishlistData.productIds))
@@ -254,9 +303,93 @@ function Storefront() {
   }, [])
 
   useEffect(() => {
+    const restore = () => {
+      const params = new URLSearchParams(window.location.search)
+      const min = params.get('min_price') || ''
+      const max = params.get('max_price') || ''
+      const pricesOk = (!min || (/^\d+(?:\.\d{1,2})?$/.test(min) && Number(min) >= 0)) && (!max || (/^\d+(?:\.\d{1,2})?$/.test(max) && Number(max) >= 0)) && (!min || !max || Number(min) <= Number(max))
+      const pageValue = Number(params.get('page'))
+      const sizeValue = Number(params.get('page_size'))
+      const restoredQuery = (params.get('search') || '').slice(0, 180)
+      restoringUrl.current = true
+      setActiveCategory((params.get('category') || '').slice(0, 100) || 'All products')
+      setQuery(restoredQuery)
+      setDebouncedQuery(restoredQuery.trim())
+      setMinPrice(pricesOk ? min : '')
+      setMaxPrice(pricesOk ? max : '')
+      setDraftMinPrice(pricesOk ? min : '')
+      setDraftMaxPrice(pricesOk ? max : '')
+      setPriceError('')
+      setAvailability(params.get('availability') === 'in_stock' ? 'available' : params.get('availability') === 'out_of_stock' ? 'unavailable' : 'all')
+      setDiscountedOnly(params.get('discounted') === 'true')
+      const discount = params.get('min_discount') || ''
+      setDiscountThreshold(['10', '30', '50'].includes(discount) ? discount : '')
+      setSort(({ featured: 'Featured', price_asc: 'Price: low to high', price_desc: 'Price: high to low', top_rated: 'Top rated', newest: 'Newest' } as Record<string, string>)[params.get('sort') || 'featured'] || 'Featured')
+      setPage(Number.isInteger(pageValue) && pageValue > 0 ? Math.min(pageValue, 100000) : 1)
+      setPageSize(Number.isInteger(sizeValue) && sizeValue >= 1 && sizeValue <= 100 ? sizeValue : 12)
+      setWishlistView(false)
+      setShowAllProducts(Boolean(params.get('category') || restoredQuery || min || max || params.get('availability') || params.get('discounted') || params.get('min_discount')))
+      setUrlRevision(revision => revision + 1)
+    }
+    window.addEventListener('popstate', restore)
+    return () => window.removeEventListener('popstate', restore)
+  }, [])
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    for (const key of ['category', 'min_price', 'max_price', 'min_discount', 'discounted', 'availability', 'search', 'sort', 'page', 'page_size']) params.delete(key)
+    if (activeCategory !== 'All products') params.set('category', activeCategory)
+    if (minPrice) params.set('min_price', minPrice)
+    if (maxPrice) params.set('max_price', maxPrice)
+    if (discountThreshold) params.set('min_discount', discountThreshold)
+    if (discountedOnly) params.set('discounted', 'true')
+    if (availability !== 'all') params.set('availability', availability === 'available' ? 'in_stock' : 'out_of_stock')
+    if (query.trim()) params.set('search', query.trim().slice(0, 180))
+    const sortValue = ({ Featured: 'featured', 'Price: low to high': 'price_asc', 'Price: high to low': 'price_desc', 'Top rated': 'top_rated', Newest: 'newest' } as Record<string, string>)[sort] || 'featured'
+    if (sortValue !== 'featured') params.set('sort', sortValue)
+    if (page > 1) params.set('page', String(page))
+    if (pageSize !== 12 || pageSizeRef.current) params.set('page_size', String(pageSize))
+    pageSizeRef.current = false
+    const nextUrl = `${window.location.pathname}${params.size ? `?${params.toString()}` : ''}${window.location.hash}`
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`
+    if (nextUrl !== currentUrl) {
+      if (restoringUrl.current || firstUrlSync.current) window.history.replaceState(null, '', nextUrl)
+      else window.history.pushState(null, '', nextUrl)
+    }
+    firstUrlSync.current = false
+    restoringUrl.current = false
+  }, [activeCategory, availability, discountedOnly, discountThreshold, maxPrice, minPrice, page, pageSize, debouncedQuery, sort, urlRevision])
+
+  useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 280)
     return () => window.clearTimeout(timer)
   }, [query])
+
+  useEffect(() => {
+    if (!filtersOpen) return
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    filterPanelRef.current?.querySelector<HTMLElement>('button, input, select')?.focus()
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setFiltersOpen(false)
+        return
+      }
+      if (event.key !== 'Tab' || !filterPanelRef.current) return
+      const focusable = [...filterPanelRef.current.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)')]
+      if (!focusable.length) return
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.body.style.overflow = previousOverflow
+      document.removeEventListener('keydown', onKeyDown)
+      filterTriggerRef.current?.focus()
+    }
+  }, [filtersOpen])
 
   useEffect(() => {
     let active = true
@@ -267,6 +400,7 @@ function Storefront() {
     if (maxPrice) params.set('max_price', maxPrice)
     if (availability !== 'all') params.set('available', availability === 'available' ? 'true' : 'false')
     if (discountedOnly) params.set('discounted', 'true')
+    if (discountThreshold) params.set('min_discount', discountThreshold)
     if (wishlistView) (wishlist.size ? [...wishlist] : [0]).forEach((id) => params.append('ids', String(id)))
     const timer = window.setTimeout(() => {
       if (!active) return
@@ -287,7 +421,7 @@ function Storefront() {
         .finally(() => { if (active) setCatalogLoading(false) })
     }, 0)
     return () => { active = false; window.clearTimeout(timer) }
-  }, [activeCategory, availability, debouncedQuery, discountedOnly, maxPrice, minPrice, page, pageSize, sort, wishlist, wishlistView])
+  }, [activeCategory, availability, debouncedQuery, discountedOnly, discountThreshold, maxPrice, minPrice, page, pageSize, sort, wishlist, wishlistView])
 
   useEffect(() => {
     let active = true
@@ -324,7 +458,15 @@ function Storefront() {
 
   const cartCount = cart.reduce((count, item) => count + item.quantity, 0)
 
-  const visibleProducts = !wishlistView && !showAllProducts && !debouncedQuery && activeCategory === 'All products' && !minPrice && !maxPrice && availability === 'all' && !discountedOnly ? products.slice(0, 4) : products
+  const departments = requestedDepartments.flatMap((label) => {
+    const exact = categories.find((category) => category.name.toLocaleLowerCase() === label.toLocaleLowerCase())
+    const category = exact || (label === 'Grocery' ? categories.find((item) => item.name.toLocaleLowerCase() === 'groceries') : undefined)
+    return category ? [{ category, label }] : []
+  })
+  const mappedCategoryIds = new Set(departments.map(({ category }) => category.id))
+  const otherDepartments = categories.filter((category) => !mappedCategoryIds.has(category.id))
+
+  const visibleProducts = !wishlistView && !showAllProducts && !debouncedQuery && activeCategory === 'All products' && !minPrice && !maxPrice && availability === 'all' && !discountedOnly && !discountThreshold ? products.slice(0, 4) : products
   const totalPages = Math.max(1, Math.ceil(resultCount / pageSize))
 
   const selectCategory = (category: string) => {
@@ -334,6 +476,40 @@ function Storefront() {
     setWishlistView(false)
     setMobileNav(false)
     document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' })
+  }
+
+  const applyPriceRange = (closeDrawer = false) => {
+    const min = draftMinPrice.trim() ? Number(draftMinPrice) : undefined
+    const max = draftMaxPrice.trim() ? Number(draftMaxPrice) : undefined
+    if ((min !== undefined && (!Number.isFinite(min) || min < 0)) || (max !== undefined && (!Number.isFinite(max) || max < 0))) {
+      setPriceError('Enter valid prices of zero or more.')
+      return
+    }
+    if (min !== undefined && max !== undefined && min > max) {
+      setPriceError('Minimum price cannot exceed maximum price.')
+      return
+    }
+    setPriceError('')
+    setMinPrice(draftMinPrice.trim())
+    setMaxPrice(draftMaxPrice.trim())
+    setPage(1)
+    setShowAllProducts(true)
+    if (closeDrawer) setFiltersOpen(false)
+  }
+
+  const clearAllFilters = () => {
+    setActiveCategory('All products')
+    setMinPrice('')
+    setMaxPrice('')
+    setDraftMinPrice('')
+    setDraftMaxPrice('')
+    setPriceError('')
+    setDiscountedOnly(false)
+    setDiscountThreshold('')
+    setAvailability('all')
+    setWishlistView(false)
+    setPage(1)
+    setShowAllProducts(true)
   }
 
   const submitSearch = (event: FormEvent<HTMLFormElement>) => {
@@ -355,6 +531,7 @@ function Storefront() {
     setMaxPrice('')
     setAvailability('all')
     setDiscountedOnly(mode === 'deals')
+    setDiscountThreshold('')
     setWishlistView(mode === 'wishlist')
     setSort(mode === 'best' ? 'Top rated' : mode === 'newest' ? 'Newest' : 'Featured')
     setShowAllProducts(mode !== 'home')
@@ -382,16 +559,20 @@ function Storefront() {
     }
   }
 
-  const addToCart = async (id: number) => {
+  const addToCart = async (id: number, name: string, quantity: number) => {
+    setAddingProducts(current => new Set(current).add(id))
     try {
       const response = await fetch(`${apiBase}/api/cart?${sessionQuery()}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ product_id: id, quantity: 1 }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ product_id: id, quantity }),
       })
       if (!response.ok) throw new Error('Could not add this product to your cart.')
       const result = await response.json() as { items: CartLine[] }
       setCart(result.items)
+      setCartNotice({ message: `${quantity} × ${name} added to cart.`, error: false })
     } catch (error) {
-      setCatalogError(error instanceof Error ? error.message : 'Could not update your cart.')
+      setCartNotice({ message: error instanceof Error ? error.message : 'Could not update your cart.', error: true })
+    } finally {
+      setAddingProducts(current => { const next = new Set(current); next.delete(id); return next })
     }
   }
 
@@ -436,7 +617,7 @@ function Storefront() {
 
   return (
     <div className="site-shell" id="top">
-      <header className="site-header">
+      <header className="site-header" ref={headerRef}>
         <div className="header-main page-container">
           <button className="mobile-menu icon-button" onClick={() => setMobileNav(!mobileNav)} aria-label="Toggle navigation"><Icon name="menu" /></button>
           <a className="brand-lockup" href="#top" aria-label="NxT Mall home">
@@ -500,22 +681,42 @@ function Storefront() {
           </div>
         </section>
 
+        <nav className="department-nav page-container" aria-label="Shop departments">
+          <div className="department-nav-scroll">
+            <button type="button" className={activeCategory === 'All products' ? 'department-link active' : 'department-link'} aria-current={activeCategory === 'All products' ? 'page' : undefined} onClick={() => selectCategory('All products')}>All</button>
+            {departments.map(({ category, label }) => <button type="button" key={category.id} className={activeCategory === category.name ? 'department-link active' : 'department-link'} aria-current={activeCategory === category.name ? 'page' : undefined} onClick={() => selectCategory(category.name)}>{label}</button>)}
+            {otherDepartments.map((category) => <button type="button" key={category.id} className={activeCategory === category.name ? 'department-link active' : 'department-link'} aria-current={activeCategory === category.name ? 'page' : undefined} onClick={() => selectCategory(category.name)}>{category.name}</button>)}
+          </div>
+        </nav>
+
         <section className="featured-section page-container" id="shop">
           <div className="featured-heading">
             <div><div className="eyebrow">{wishlistView ? 'YOUR WISHLIST' : discountedOnly ? 'DEALS & OFFERS' : activeCategory !== 'All products' ? 'SHOP BY CATEGORY' : 'FEATURED PRODUCTS'}</div><h2>{wishlistView ? 'Your Wishlist' : activeCategory === 'All products' ? 'Best Deals Just for You' : activeCategory}</h2><p>{wishlistView && unavailableWishlistCount ? `${unavailableWishlistCount} saved ${unavailableWishlistCount === 1 ? 'product is' : 'products are'} currently unavailable and hidden from the active catalog.` : 'Top picks. Great prices. Unbeatable quality.'}</p></div>
             <div className="featured-actions"><label className="sort-control"><span>Sort by</span><select aria-label="Sort products" value={sort} onChange={(event) => { setSort(event.target.value); setShowAllProducts(true); setPage(1) }}><option value="Featured">Featured</option><option value="Price: low to high">Price: low to high</option><option value="Price: high to low">Price: high to low</option><option value="Top rated">Highest rated</option><option value="Newest">Newest</option></select><Icon name="chevron" size={13} /></label><button className="view-all" onClick={() => { setShowAllProducts(true); setWishlistView(false); setPage(1) }}>View All <Icon name="arrow" size={16} /></button></div>
           </div>
-          <div className="discovery-controls" aria-label="Filter products">
-            <label>Category<select value={activeCategory} onChange={(event) => selectCategory(event.target.value)}><option>All products</option>{categories.map((category) => <option key={category.id} value={category.name}>{category.name}</option>)}</select></label>
-            <label>Min price<input inputMode="decimal" type="number" min="0" step="1" value={minPrice} onChange={(event) => { setMinPrice(event.target.value); setPage(1); setShowAllProducts(true) }} placeholder="₹ 0" /></label>
-            <label>Max price<input inputMode="decimal" type="number" min="0" step="1" value={maxPrice} onChange={(event) => { setMaxPrice(event.target.value); setPage(1); setShowAllProducts(true) }} placeholder="No limit" /></label>
-            <label>Availability<select value={availability} onChange={(event) => { setAvailability(event.target.value as 'all' | 'available' | 'unavailable'); setPage(1); setShowAllProducts(true) }}><option value="all">All products</option><option value="available">In stock</option><option value="unavailable">Out of stock</option></select></label>
-            <label className="discovery-checkbox"><input type="checkbox" checked={discountedOnly} onChange={(event) => { setDiscountedOnly(event.target.checked); setPage(1); setShowAllProducts(true) }} /> Discounted</label>
-            {(minPrice || maxPrice || availability !== 'all' || discountedOnly || activeCategory !== 'All products') && <button className="clear-filters" type="button" onClick={() => { setMinPrice(''); setMaxPrice(''); setAvailability('all'); setDiscountedOnly(false); setActiveCategory('All products'); setPage(1) }}>Clear filters</button>}
+          <button ref={filterTriggerRef} className="filter-open-button" type="button" aria-controls="product-filter-sidebar" aria-expanded={filtersOpen} onClick={() => { setDraftMinPrice(minPrice); setDraftMaxPrice(maxPrice); setPriceError(''); setFiltersOpen(true) }}>Filters{[activeCategory !== 'All products', Boolean(minPrice || maxPrice), discountedOnly || Boolean(discountThreshold), availability !== 'all'].filter(Boolean).length ? ` (${[activeCategory !== 'All products', Boolean(minPrice || maxPrice), discountedOnly || Boolean(discountThreshold), availability !== 'all'].filter(Boolean).length})` : ''}</button>
+          <div className="filter-layout">
+            {filtersOpen && <button className="filter-backdrop" type="button" aria-label="Close filters" onClick={() => setFiltersOpen(false)} />}
+            <aside ref={filterPanelRef} id="product-filter-sidebar" className={`filter-sidebar${filtersOpen ? ' is-open' : ''}`} role={filtersOpen ? 'dialog' : 'complementary'} aria-modal={filtersOpen || undefined} aria-labelledby="filter-sidebar-title" aria-hidden={window.matchMedia('(max-width: 760px)').matches && !filtersOpen}>
+              <div className="filter-sidebar-header"><h3 id="filter-sidebar-title">Filters</h3><button type="button" className="filter-close" onClick={() => setFiltersOpen(false)} aria-label="Close filters">×</button><button type="button" className="filter-clear-all" onClick={clearAllFilters}>Clear All</button></div>
+              <section className="filter-section"><button type="button" className="filter-section-toggle" aria-expanded={filterSections.category} onClick={() => setFilterSections(value => ({ ...value, category: !value.category }))}>Category <span>{filterSections.category ? '−' : '+'}</span></button>{filterSections.category && <div className="filter-section-content"><label className="filter-select-label" htmlFor="filter-category">Department</label><select id="filter-category" value={activeCategory} onChange={event => selectCategory(event.target.value)}><option value="All products">All products</option>{categories.map(category => <option key={category.id} value={category.name}>{category.name}</option>)}</select></div>}</section>
+              <section className="filter-section"><button type="button" className="filter-section-toggle" aria-expanded={filterSections.price} onClick={() => setFilterSections(value => ({ ...value, price: !value.price }))}>Price <span>{filterSections.price ? '−' : '+'}</span></button>{filterSections.price && <div className="filter-section-content"><div className="filter-price-fields"><label>Min price<input inputMode="decimal" type="number" min="0" step="1" value={draftMinPrice} onChange={event => { setDraftMinPrice(event.target.value); setPriceError('') }} placeholder="₹ 0" /></label><label>Max price<input inputMode="decimal" type="number" min="0" step="1" value={draftMaxPrice} onChange={event => { setDraftMaxPrice(event.target.value); setPriceError('') }} placeholder="No limit" /></label></div>{priceError && <p className="filter-price-error" role="alert">{priceError}</p>}<button type="button" className="filter-apply-price" onClick={() => applyPriceRange()}>Apply price</button></div>}</section>
+              <section className="filter-section"><button type="button" className="filter-section-toggle" aria-expanded={filterSections.discount} onClick={() => setFilterSections(value => ({ ...value, discount: !value.discount }))}>Discount <span>{filterSections.discount ? '−' : '+'}</span></button>{filterSections.discount && <div className="filter-section-content"><label className="filter-check"><input type="checkbox" checked={discountedOnly} onChange={event => { setDiscountedOnly(event.target.checked); setPage(1); setShowAllProducts(true) }} /> Discounted products only</label><div className="filter-discount-options">{[['10', '10% or more'], ['30', '30% or more'], ['50', '50% or more']].map(([value, label]) => <button key={value} type="button" className={discountThreshold === value ? 'filter-option selected' : 'filter-option'} aria-pressed={discountThreshold === value} onClick={() => { setDiscountThreshold(current => current === value ? '' : value); setPage(1); setShowAllProducts(true) }}>{label}</button>)}</div></div>}</section>
+              <section className="filter-section"><button type="button" className="filter-section-toggle" aria-expanded={filterSections.availability} onClick={() => setFilterSections(value => ({ ...value, availability: !value.availability }))}>Availability <span>{filterSections.availability ? '−' : '+'}</span></button>{filterSections.availability && <div className="filter-section-content filter-availability">{[['all', 'All products'], ['available', 'In Stock'], ['unavailable', 'Out of Stock']].map(([value, label]) => <label className="filter-check" key={value}><input type="radio" name="product-availability" checked={availability === value} onChange={() => { setAvailability(value as 'all' | 'available' | 'unavailable'); setPage(1); setShowAllProducts(true) }} />{label}</label>)}</div>}</section>
+              <div className="filter-drawer-actions"><button type="button" className="filter-mobile-apply" onClick={() => applyPriceRange(true)}>Apply &amp; Close</button><button type="button" className="filter-mobile-close" onClick={() => setFiltersOpen(false)}>Close</button></div>
+            </aside>
+            <div className="filter-results">
+          <div className="active-filter-chips" aria-label="Active filters">
+            {activeCategory !== 'All products' && <button type="button" className="active-filter-chip" onClick={() => selectCategory('All products')}>Category: {activeCategory} <span aria-hidden="true">×</span></button>}
+            {minPrice && <button type="button" className="active-filter-chip" onClick={() => { setMinPrice(''); setDraftMinPrice(''); setPage(1) }}>Min: ₹{minPrice} <span aria-hidden="true">×</span></button>}
+            {maxPrice && <button type="button" className="active-filter-chip" onClick={() => { setMaxPrice(''); setDraftMaxPrice(''); setPage(1) }}>Max: ₹{maxPrice} <span aria-hidden="true">×</span></button>}
+            {discountedOnly && <button type="button" className="active-filter-chip" onClick={() => { setDiscountedOnly(false); setPage(1) }}>Discounted <span aria-hidden="true">×</span></button>}
+            {discountThreshold && <button type="button" className="active-filter-chip" onClick={() => { setDiscountThreshold(''); setPage(1) }}>Discount: {discountThreshold}%+ <span aria-hidden="true">×</span></button>}
+            {availability !== 'all' && <button type="button" className="active-filter-chip" onClick={() => { setAvailability('all'); setPage(1) }}>{availability === 'available' ? 'In Stock' : 'Out of Stock'} <span aria-hidden="true">×</span></button>}
           </div>
           <p className="discovery-count" role="status">{catalogLoading ? 'Updating results…' : `${resultCount} ${resultCount === 1 ? 'product' : 'products'} found`}</p>
-          <div className={showAllProducts || debouncedQuery || activeCategory !== 'All products' || wishlistView || minPrice || maxPrice || availability !== 'all' || discountedOnly ? 'featured-layout catalog-expanded' : 'featured-layout'}>
-            {!showAllProducts && !debouncedQuery && activeCategory === 'All products' && !wishlistView && !minPrice && !maxPrice && availability === 'all' && !discountedOnly && <a className="limited-offer" id="offer" href="#shop" onClick={() => { setShowAllProducts(true); setActiveCategory('All products') }} aria-label="Shop the limited time offer, up to 50 percent off"><img src="/nxt-design/promo-limited-50.png" alt="Limited Time Offer: Up to 50% OFF on top brands. Shop Now." /></a>}
+          <div className={showAllProducts || debouncedQuery || activeCategory !== 'All products' || wishlistView || minPrice || maxPrice || availability !== 'all' || discountedOnly || discountThreshold ? 'featured-layout catalog-expanded' : 'featured-layout'}>
+            {!showAllProducts && !debouncedQuery && activeCategory === 'All products' && !wishlistView && !minPrice && !maxPrice && availability === 'all' && !discountedOnly && !discountThreshold && <a className="limited-offer" id="offer" href="#shop" onClick={() => { setShowAllProducts(true); setActiveCategory('All products') }} aria-label="Shop the limited time offer, up to 50 percent off"><img src="/nxt-design/promo-limited-50.png" alt="Limited Time Offer: Up to 50% OFF on top brands. Shop Now." /></a>}
             <div className="product-grid">
               {catalogLoading && <div className="empty-results" role="status">Loading products…</div>}
               {!catalogLoading && catalogError && products.length === 0 && <div className="empty-results" role="status"><strong>Store data is unavailable.</strong><span>Start the API and connect MySQL to load the catalog.</span></div>}
@@ -523,16 +724,27 @@ function Storefront() {
                 const gallery = product.images?.length ? product.images : [product.image]
                 const imageIndex = Math.min(productGalleryIndexes[product.id] || 0, gallery.length - 1)
                 const moveImage = (next: number) => setProductGalleryIndexes(current => ({ ...current, [product.id]: (next + gallery.length) % gallery.length }))
+                const inCart = cart.find(item => item.product.id === product.id)?.quantity || 0
+                const maxQuantity = Math.max(0, Math.min(99, product.stock) - inCart)
+                const quantity = Math.min(cardQuantities[product.id] || 1, Math.max(1, maxQuantity))
+                const changeQuantity = (value: number) => setCardQuantities(current => ({ ...current, [product.id]: Math.max(1, Math.min(maxQuantity, value)) }))
                 return <article className="product-card" key={product.id}>
                   <div className="product-image"><a className="product-card-image-link" href={`/products/${product.id}`} aria-label={`View ${product.name}`}><img src={productImageUrl(gallery[imageIndex])} alt={`${product.name}, image ${imageIndex + 1} of ${gallery.length}`} loading="lazy" /></a>{product.discount && <span className="discount-badge">{product.discount}</span>}<button className={wishlist.has(product.id) ? 'wishlist-button saved' : 'wishlist-button'} onClick={() => toggleWishlist(product.id)} aria-label={`${wishlist.has(product.id) ? 'Remove from' : 'Add to'} wishlist: ${product.name}`}><Icon name="heart" size={19} /></button>{gallery.length > 1 && <div className="product-gallery-navigation"><button type="button" onClick={() => moveImage(imageIndex - 1)} aria-label={`Previous ${product.name} image`}>‹</button><div>{gallery.map((_, index) => <button type="button" key={index} className={imageIndex === index ? 'selected' : ''} onClick={() => moveImage(index)} aria-label={`Show ${product.name} image ${index + 1}`} aria-pressed={imageIndex === index}/>)}</div><button type="button" onClick={() => moveImage(imageIndex + 1)} aria-label={`Next ${product.name} image`}>›</button></div>}</div>
                   <div className="product-information"><div><p className="product-category">{product.category}</p><h3><a className="product-detail-link" href={`/products/${product.id}`}>{product.name}</a></h3><p className="product-description">{product.description}</p><div className="rating"><span>★</span><strong>{product.rating}</strong><small>({product.reviews})</small></div></div><div className="product-price"><strong>{formatINR(product.price)}</strong><del>{formatINR(product.oldPrice)}</del></div></div>
-                  <button className="add-to-cart" onClick={() => void addToCart(product.id)}><Icon name="cart" size={16} /> Add to Cart</button>
+                  <div className="card-quantity" role="group" aria-label={`Quantity for ${product.name}`}>
+                    <button type="button" aria-label={`Decrease quantity of ${product.name}`} disabled={quantity <= 1 || addingProducts.has(product.id)} onClick={() => changeQuantity(quantity - 1)}>−</button>
+                    <span aria-live="polite">{maxQuantity ? quantity : 0}</span>
+                    <button type="button" aria-label={`Increase quantity of ${product.name}`} disabled={quantity >= maxQuantity || addingProducts.has(product.id)} onClick={() => changeQuantity(quantity + 1)}>+</button>
+                  </div>
+                  <button className="add-to-cart" disabled={!maxQuantity || addingProducts.has(product.id)} onClick={() => void addToCart(product.id, product.name, quantity)}><Icon name="cart" size={16} /> {addingProducts.has(product.id) ? 'Adding…' : maxQuantity ? 'Add to Cart' : 'Unavailable'}</button>
                 </article>
               })}
-              {!catalogLoading && !catalogError && visibleProducts.length === 0 && <div className="empty-results"><strong>{wishlistView ? 'Your wishlist is empty.' : 'No products found.'}</strong><span>Try a different search or adjust your filters.</span><button onClick={() => { clearSearch(); setMinPrice(''); setMaxPrice(''); setAvailability('all'); setDiscountedOnly(false); setActiveCategory('All products'); setWishlistView(false); setShowAllProducts(false); setPage(1) }}>Clear search and filters</button></div>}
+              {!catalogLoading && !catalogError && visibleProducts.length === 0 && <div className="empty-results"><strong>{wishlistView ? 'Your wishlist is empty.' : 'No products found.'}</strong><span>Try a different search or adjust your filters.</span><button onClick={() => { clearSearch(); setMinPrice(''); setMaxPrice(''); setAvailability('all'); setDiscountedOnly(false); setDiscountThreshold(''); setActiveCategory('All products'); setWishlistView(false); setShowAllProducts(false); setPage(1) }}>Clear search and filters</button></div>}
             </div>
           </div>
           {!catalogLoading && !catalogError && !wishlistView && resultCount > pageSize && <nav className="discovery-pagination" aria-label="Product pages"><button type="button" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1}>Previous</button><span>Page {page} of {totalPages}</span><button type="button" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages}>Next</button></nav>}
+            </div>
+          </div>
         </section>
 
         <section className="wide-promo page-container"><a href="#shop" aria-label="Shop deals: up to 60 percent off"><img src="/nxt-design/promo-60.png" alt="Big Savings, Bigger Smiles. Up to 60% off on fashion, electronics and more. Shop Deals." loading="lazy" /></a></section>
@@ -542,15 +754,19 @@ function Storefront() {
 
       <footer className="site-footer" id="footer">
         <div className="footer-main page-container">
-          <div className="footer-brand"><a className="footer-logo" href="#top"><img src={brandMark} alt="" /><span><strong><b>NxT</b> Mall</strong><small>Shop Smarter. Live Better.</small></span></a><p>Good things for your everyday.</p></div>
-          <div className="footer-column"><strong>Quick Links</strong><a href="#top">Home</a><a href="#categories">About Us</a><a href="#footer">Contact Us</a><a href="#footer">FAQs</a></div>
-          <div className="footer-column"><strong>Customer Care</strong><a href="#footer">Help Center</a><a href="#footer">Track Order</a><a href="#footer">Shipping Policy</a><a href="#footer">Return Policy</a></div>
-          <div className="footer-social"><strong>Follow Us</strong><div><a href="#footer" aria-label="Facebook">f</a><a href="#footer" aria-label="Instagram">◎</a><a href="#footer" aria-label="YouTube">▶</a><a href="#footer" aria-label="X">𝕏</a><a href="#footer" aria-label="Pinterest">p</a></div></div>
-          <div className="footer-newsletter"><strong>Subscribe to Our Newsletter</strong><p>Get the latest updates, offers and more.</p>{subscribed ? <div className="subscribe-success" role="status">Thanks for subscribing!</div> : <form onSubmit={(event) => void subscribe(event)}><input name="email" type="email" required aria-label="Email address" placeholder="Enter your email address" /><button aria-label="Subscribe"><Icon name="arrow" size={18} /></button></form>}</div>
+          <div className="footer-brand">
+            <a className="footer-logo" href="#top"><img src={brandMark} alt="" /><span><strong><b>NxT</b> Mall</strong><small>Shop Smarter. Live Better.</small></span></a>
+            <p>Everything You Need, All in One Place.</p>
+            <div className="footer-newsletter" id="footer-newsletter"><strong>Stay in the loop</strong><p>Get the latest updates and offers.</p>{subscribed ? <div className="subscribe-success" role="status">Thanks for subscribing!</div> : <form onSubmit={(event) => void subscribe(event)}><input name="email" type="email" required aria-label="Email address" placeholder="Your email address" /><button aria-label="Subscribe"><Icon name="arrow" size={18} /></button></form>}</div>
+          </div>
+          <nav className="footer-column" aria-label="Shop"><h2>Shop</h2><a href="#shop" onClick={() => chooseDiscovery('deals')}>Deals &amp; Offers</a><a href="#shop" onClick={() => selectCategory('All products')}>All Products</a>{categories.map(category => <a key={category.id} href="#shop" onClick={() => selectCategory(category.name)}>{category.name}</a>)}</nav>
+          <nav className="footer-column" aria-label="Customer service"><h2>Customer Service</h2><a href="/my-orders">Track an order</a><a href="/account">Account settings</a><a href="#footer-newsletter">Newsletter</a></nav>
+          <nav className="footer-column" aria-label="Your shopping"><h2>Your Shopping</h2><a href={currentUser ? '/account' : '/auth'}>My Account</a><a href="#shop" onClick={() => chooseDiscovery('wishlist')}>My Wishlist</a><button type="button" onClick={() => setCartOpen(true)}>Shopping Cart</button><a href="/my-orders">Order Tracking</a></nav>
         </div>
-        <div className="footer-bottom page-container"><span>© 2025 NxT Mall. All rights reserved.</span><span><a href="#footer">Privacy Policy</a><i /> <a href="#footer">Terms & Conditions</a></span></div>
+        <div className="footer-bottom page-container"><span>© 2026 NxT Mall. All rights reserved.</span><button type="button" className="footer-top" onClick={() => document.getElementById('top')?.scrollIntoView({ behavior: 'smooth' })}><span aria-hidden="true">↑</span> Back to top</button></div>
       </footer>
 
+      {cartNotice && <div className={`cart-toast ${cartNotice.error ? 'error' : ''}`} role={cartNotice.error ? 'alert' : 'status'}><span>{cartNotice.message}</span>{!cartNotice.error && <button type="button" onClick={() => { setCartNotice(null); setCartOpen(true) }}>View cart</button>}<button type="button" aria-label="Dismiss notification" onClick={() => setCartNotice(null)}>×</button></div>}
       {cartOpen && <div className="overlay" role="presentation" onClick={() => setCartOpen(false)}><aside className="cart-drawer" role="dialog" aria-modal="true" aria-label="Your shopping cart" onClick={(event) => event.stopPropagation()}><div className="drawer-heading"><div><span className="eyebrow">YOUR BAG</span><h2>Shopping Cart <small>({cartCount})</small></h2></div><button className="drawer-close" onClick={() => setCartOpen(false)} aria-label="Close cart"><Icon name="close" /></button></div>{cartCount === 0 ? <div className="cart-empty"><span className="empty-cart-icon"><Icon name="cart" size={28} /></span><strong>Your cart is empty</strong><p>Find something lovely for your everyday.</p><button className="drawer-shop" onClick={() => { setCartOpen(false); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }}>Continue Shopping <Icon name="arrow" size={16} /></button></div> : <div className="cart-filled">{cart.map(({ product, quantity }) => <div className="cart-feedback" key={product.id}><span>{product.name} × {quantity}</span><strong>{formatINR(product.price * quantity)}</strong><button onClick={() => void removeFromCart(product.id)} aria-label={`Remove ${product.name} from cart`}>Remove</button></div>)}<div className="cart-total"><span>Subtotal</span><strong>{formatINR(cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0))}</strong></div><a className="drawer-shop" href="/checkout">Proceed to checkout <Icon name="arrow" size={16} /></a><button className="cart-continue" onClick={() => setCartOpen(false)}>Continue Shopping</button></div>}<div className="drawer-note"><Icon name="shield" size={16} /> Secure checkout with trusted payment methods</div></aside></div>}
     </div>
   )

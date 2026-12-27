@@ -862,6 +862,7 @@ def list_products(
     max_price: Decimal | None = Query(default=None, ge=0),
     available: bool | None = None,
     discounted: bool | None = None,
+    min_discount: int | None = Query(default=None, ge=1, le=100),
     ids: list[int] | None = Query(default=None),
     limit: int = Query(24, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -885,10 +886,14 @@ def list_products(
         stmt = stmt.where(Product.stock > 0)
     elif available is False:
         stmt = stmt.where(Product.stock <= 0)
+    discount_percent = (Product.old_price - Product.price) * 100 / func.nullif(Product.old_price, 0)
+    has_discount = Product.old_price.is_not(None) & Product.price.is_not(None) & (Product.old_price > 0) & (Product.price < Product.old_price)
     if discounted is True:
-        stmt = stmt.where(Product.discount.is_not(None), Product.discount != "")
+        stmt = stmt.where(has_discount)
     elif discounted is False:
-        stmt = stmt.where(or_(Product.discount.is_(None), Product.discount == ""))
+        stmt = stmt.where(or_(Product.old_price.is_(None), Product.price.is_(None), Product.old_price <= 0, Product.price >= Product.old_price))
+    if min_discount is not None:
+        stmt = stmt.where(has_discount, discount_percent >= min_discount)
     total = db.scalar(select(func.count(Product.id)).select_from(Product).join(Category).where(*stmt._where_criteria)) or 0
     if sort == "price_asc":
         stmt = stmt.order_by(Product.price.asc(), Product.id.asc())

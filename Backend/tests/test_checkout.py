@@ -263,6 +263,33 @@ class CheckoutIntegrationTests(unittest.TestCase):
         self.assertIn({"label": "Alpha Jacket", "type": "product"}, suggestions.json())
         self.assertEqual(self.client.get("/api/products?min_price=300&max_price=100").status_code, 422)
 
+    def test_discount_percentage_filters_are_price_based_and_composable(self):
+        with self.sessions.begin() as db:
+            category = db.scalar(select(Category).where(Category.name == "Checkout"))
+            db.add_all([
+                Product(id=20, name="Ten Percent", category_id=category.id, description="Catalog item", price=Decimal("90"), old_price=Decimal("100"), rating="0", reviews="0", image="/10.png", stock=4, active=True),
+                Product(id=21, name="Thirty Percent", category_id=category.id, description="Catalog item", price=Decimal("70"), old_price=Decimal("100"), rating="0", reviews="0", image="/30.png", stock=3, active=True),
+                Product(id=22, name="Fifty Percent", category_id=category.id, description="Catalog item", price=Decimal("50"), old_price=Decimal("100"), rating="0", reviews="0", image="/50.png", stock=2, active=True),
+                Product(id=23, name="Zero Original", category_id=category.id, description="Catalog item", price=Decimal("40"), old_price=Decimal("0"), rating="0", reviews="0", image="/zero.png", stock=2, active=True),
+                Product(id=24, name="No Discount", category_id=category.id, description="Catalog item", price=Decimal("100"), old_price=Decimal("100"), rating="0", reviews="0", image="/same.png", stock=0, active=True),
+                Product(id=25, name="Price Increased", category_id=category.id, description="Catalog item", price=Decimal("110"), old_price=Decimal("100"), rating="0", reviews="0", image="/higher.png", stock=2, active=True),
+            ])
+
+        all_products = self.client.get("/api/products?category=Checkout&limit=100")
+        self.assertEqual(all_products.status_code, 200, all_products.text)
+        self.assertEqual(all_products.headers["X-Total-Count"], "7")
+        expected = {10: {20, 21, 22}, 30: {21, 22}, 50: {22}}
+        for minimum, product_ids in expected.items():
+            response = self.client.get(f"/api/products?category=Checkout&min_discount={minimum}&limit=100")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual({item["id"] for item in response.json()}, product_ids)
+
+        no_discount = self.client.get("/api/products?category=Checkout&discounted=false&limit=100")
+        self.assertEqual({item["id"] for item in no_discount.json()}, {23, 24, 25})
+        combined = self.client.get("/api/products?category=Checkout&min_discount=30&min_price=50&max_price=100&available=true&q=percent&sort=price_desc&limit=1&offset=0")
+        self.assertEqual(combined.headers["X-Total-Count"], "2")
+        self.assertEqual([item["id"] for item in combined.json()], [21])
+
     def test_checkout_uses_saved_address_snapshot_and_rejects_other_users_address(self):
         with self.sessions.begin() as db:
             own_address = CustomerAddress(user_id=1, label="Home", address="Saved Street 1", city="Pune", state="Maharashtra", pincode="411001", is_default=True)
