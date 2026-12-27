@@ -26,8 +26,33 @@ type Product = {
 type Category = { id: number; name: string; image: string }
 const requestedDepartments = ['Electronics', 'Fashion', 'Home & Kitchen', 'Beauty', 'Grocery', 'Sports', 'Books']
 const popularSearches = ['Smartphone', 'Headphones', 'Kurta', 'Air fryer', 'Running shoes', 'Smartwatch']
+const featuredBrands = ['Samsung', 'Nike', 'Adidas', 'Apple', 'boAt', 'Puma', 'Vivo', 'Sony', 'U.S. Polo Assn.', 'Lenovo', 'Philips', 'JBL']
+const brandLogos: Record<string, string> = {
+  Samsung: 'samsung', Nike: 'nike', Adidas: 'adidas', Apple: 'apple',
+  boAt: 'boat', Puma: 'puma', Vivo: 'vivo', Sony: 'sony',
+  'U.S. Polo Assn.': 'uspoloassn', Lenovo: 'lenovo', Philips: 'philips', JBL: 'jbl',
+}
+const brandWebsites: Record<string, string> = {
+  Samsung: 'https://www.samsung.com/in/', Nike: 'https://www.nike.com/in/',
+  Adidas: 'https://www.adidas.co.in/', Apple: 'https://www.apple.com/',
+  boAt: 'https://www.boat-lifestyle.com/', Puma: 'https://in.puma.com/',
+  Vivo: 'https://www.vivo.com/in/', Sony: 'https://www.sony.co.in/',
+  'U.S. Polo Assn.': 'https://www.uspoloassn.com/', Lenovo: 'https://www.lenovo.com/in/en/',
+  Philips: 'https://www.philips.co.in/', JBL: 'https://www.jbl.com/',
+}
 type HeroSlide = { eyebrow: string; lineOne: string; lineTwo: string; highlight: string; description: string; image: string; alt: string }
 type CartLine = { product: Product; quantity: number }
+
+function ProductRating({ id, rating, reviews }: Pick<Product, 'id' | 'rating' | 'reviews'>) {
+  const count = Number(reviews)
+  const actual = Number(rating)
+  const rated = Number.isFinite(count) && count > 0 && Number.isFinite(actual) && actual >= 1 && actual <= 5
+  const value = rated ? actual : (35 + ((id * 17 + 11) % 16)) / 10
+  return <div className="rating" aria-label={rated ? `${value} out of 5 stars, ${count} reviews` : `Illustrative rating ${value} out of 5, no reviews`}>
+    <span className="rating-stars" aria-hidden="true">{Array.from({ length: 5 }, (_, index) => <span key={index} className="rating-star"><span style={{ width: `${Math.max(0, Math.min(1, value - index)) * 100}%` }}>★</span>★</span>)}</span>
+    <small>{rated ? `${value.toFixed(1)} (${count})` : `${value.toFixed(1)} · Preview`}</small>
+  </div>
+}
 type ProductSuggestion = { label: string; type: 'product' | 'category' }
 
 function ProductDetailPage({ productId }: { productId: string }) {
@@ -128,7 +153,6 @@ function ProductDetailPage({ productId }: { productId: string }) {
   if (error && !product) return <main className="product-detail-state page-container" role="alert"><span className="eyebrow">COULD NOT LOAD PRODUCT</span><h1>Product details are unavailable.</h1><p>{error}</p><a className="product-detail-back" href="/">Back to shopping</a></main>
   if (!product) return null
 
-  const hasRating = Number(product.rating) > 0 && Boolean(product.reviews?.trim() && product.reviews !== '0')
   return <main className="product-detail page-container">
     <nav className="product-breadcrumb" aria-label="Breadcrumb"><a href="/">Home</a><span aria-hidden="true">/</span><span>{product.category}</span><span aria-hidden="true">/</span><span aria-current="page">{product.name}</span></nav>
     <section className="product-detail-layout" aria-labelledby="product-detail-title">
@@ -142,7 +166,7 @@ function ProductDetailPage({ productId }: { productId: string }) {
       <div className="product-detail-copy">
         <p className="product-detail-category">{product.category}</p>
         <h1 id="product-detail-title">{product.name}</h1>
-        {hasRating && <p className="product-detail-rating" aria-label={`Rated ${product.rating} out of 5, ${product.reviews} reviews`}><span aria-hidden="true">★</span> <strong>{product.rating}</strong> <span>({product.reviews})</span></p>}
+        <ProductRating id={product.id} rating={product.rating} reviews={product.reviews} />
         <div className="product-detail-prices"><strong>{formatINR(product.price)}</strong>{product.oldPrice > product.price && <del>{formatINR(product.oldPrice)}</del>}{product.discount && <span>{product.discount} off</span>}</div>
         <p className="product-detail-description">{product.description || 'No description is available for this product.'}</p>
         <p className={product.stock > 0 ? 'product-detail-stock available' : 'product-detail-stock unavailable'} role="status">{product.stock > 0 ? `${product.stock} in stock` : 'Out of stock'}</p>
@@ -252,6 +276,7 @@ function Storefront() {
   const filterPanelRef = useRef<HTMLElement>(null)
   const filterTriggerRef = useRef<HTMLButtonElement>(null)
   const [page, setPage] = useState(Number.isInteger(initialPage) && initialPage > 0 ? Math.min(initialPage, 100000) : 1)
+  const [showEntireCatalog, setShowEntireCatalog] = useState(false)
   const [pageSize, setPageSize] = useState(Number.isInteger(initialPageSize) && initialPageSize >= 1 && initialPageSize <= 100 ? initialPageSize : 12)
   const pageSizeRef = useRef(initialPageSize === 12 || (Number.isInteger(initialPageSize) && initialPageSize >= 1 && initialPageSize <= 100))
   const [resultCount, setResultCount] = useState(0)
@@ -267,8 +292,17 @@ function Storefront() {
   const [wishlistView, setWishlistView] = useState(false)
   const [productGalleryIndexes, setProductGalleryIndexes] = useState<Record<number, number>>({})
   const [cardQuantities, setCardQuantities] = useState<Record<number, number>>({})
+  const [expandedCardQuantities, setExpandedCardQuantities] = useState<Set<number>>(new Set())
   const [addingProducts, setAddingProducts] = useState<Set<number>>(new Set())
   const [cartNotice, setCartNotice] = useState<{ message: string; error: boolean } | null>(null)
+  const [quickView, setQuickView] = useState<Product | null>(null)
+  const quickViewRef = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    if (!quickView) return
+    const dialog = quickViewRef.current
+    dialog?.showModal()
+    return () => dialog?.close()
+  }, [quickView])
 
   useEffect(() => {
     if (!cartNotice) return
@@ -395,7 +429,7 @@ function Storefront() {
 
   useEffect(() => {
     let active = true
-    const params = new URLSearchParams({ limit: String(pageSize), offset: String((page - 1) * pageSize), sort: sort === 'Price: low to high' ? 'price_asc' : sort === 'Price: high to low' ? 'price_desc' : sort === 'Top rated' ? 'top_rated' : sort === 'Newest' ? 'newest' : 'featured' })
+    const params = new URLSearchParams({ limit: String(showEntireCatalog ? 100 : pageSize), offset: String(showEntireCatalog ? 0 : (page - 1) * pageSize), sort: sort === 'Price: low to high' ? 'price_asc' : sort === 'Price: high to low' ? 'price_desc' : sort === 'Top rated' ? 'top_rated' : sort === 'Newest' ? 'newest' : 'featured' })
     if (activeCategory !== 'All products') params.set('category', activeCategory)
     if (debouncedQuery) params.set('q', debouncedQuery)
     if (minPrice) params.set('min_price', minPrice)
@@ -408,22 +442,33 @@ function Storefront() {
       if (!active) return
       setCatalogLoading(true)
       setCatalogError('')
-      void fetch(`${apiBase}/api/products?${params}`)
-        .then(async (response) => {
+      void (async () => {
+          const response = await fetch(`${apiBase}/api/products?${params}`)
           if (!response.ok) {
             const body = await response.json().catch(() => null) as { detail?: string } | null
             throw new Error(body?.detail || 'Products could not be loaded.')
           }
           const data = await response.json() as Product[]
+          const total = Number(response.headers.get('X-Total-Count') || data.length)
+          if (showEntireCatalog) {
+            while (active && data.length < total) {
+              params.set('offset', String(data.length))
+              const next = await fetch(`${apiBase}/api/products?${params}`)
+              if (!next.ok) throw new Error('Products could not be loaded.')
+              const batch = await next.json() as Product[]
+              if (!batch.length) break
+              data.push(...batch)
+            }
+          }
           if (!active) return
           setProducts(data)
-          setResultCount(Number(response.headers.get('X-Total-Count') || data.length))
-        })
+          setResultCount(total)
+        })()
         .catch((error: unknown) => { if (active) { setProducts([]); setResultCount(0); setCatalogError(error instanceof Error ? error.message : 'Products could not be loaded.') } })
         .finally(() => { if (active) setCatalogLoading(false) })
     }, 0)
     return () => { active = false; window.clearTimeout(timer) }
-  }, [activeCategory, availability, debouncedQuery, discountedOnly, discountThreshold, maxPrice, minPrice, page, pageSize, sort, wishlist, wishlistView])
+  }, [activeCategory, availability, debouncedQuery, discountedOnly, discountThreshold, maxPrice, minPrice, page, pageSize, showEntireCatalog, sort, wishlist, wishlistView])
 
   useEffect(() => {
     let active = true
@@ -571,8 +616,10 @@ function Storefront() {
       const result = await response.json() as { items: CartLine[] }
       setCart(result.items)
       setCartNotice({ message: `${quantity} × ${name} added to cart.`, error: false })
+      return true
     } catch (error) {
       setCartNotice({ message: error instanceof Error ? error.message : 'Could not update your cart.', error: true })
+      return false
     } finally {
       setAddingProducts(current => { const next = new Set(current); next.delete(id); return next })
     }
@@ -622,7 +669,7 @@ function Storefront() {
       <header className="site-header" ref={headerRef}>
         <div className="header-main page-container">
           <button className="mobile-menu icon-button" onClick={() => setMobileNav(!mobileNav)} aria-label="Toggle navigation"><Icon name="menu" /></button>
-          <a className="brand-lockup" href="#top" aria-label="NxT Mall home">
+          <a className="brand-lockup" href="/" aria-label="NxT Mall home">
             <img src={brandMark} alt="" />
             <span><strong><b>NxT</b> Mall</strong><small>Shop Smarter. Live Better.</small></span>
           </a>
@@ -719,7 +766,6 @@ function Storefront() {
           </div>
           <p className="discovery-count" role="status">{catalogLoading ? 'Updating results…' : `${resultCount} ${resultCount === 1 ? 'product' : 'products'} found`}</p>
           <div className={showAllProducts || debouncedQuery || activeCategory !== 'All products' || wishlistView || minPrice || maxPrice || availability !== 'all' || discountedOnly || discountThreshold ? 'featured-layout catalog-expanded' : 'featured-layout'}>
-            {!showAllProducts && !debouncedQuery && activeCategory === 'All products' && !wishlistView && !minPrice && !maxPrice && availability === 'all' && !discountedOnly && !discountThreshold && <a className="limited-offer" id="offer" href="#shop" onClick={() => { setShowAllProducts(true); setActiveCategory('All products') }} aria-label="Shop the limited time offer, up to 50 percent off"><img src="/nxt-design/promo-limited-50.png" alt="Limited Time Offer: Up to 50% OFF on top brands. Shop Now." /></a>}
             <div className="product-grid">
               {catalogLoading && <div className="empty-results" role="status">Loading products…</div>}
               {!catalogLoading && catalogError && products.length === 0 && <div className="empty-results" role="status"><strong>Store data is unavailable.</strong><span>Start the API and connect MySQL to load the catalog.</span></div>}
@@ -733,32 +779,46 @@ function Storefront() {
                 const changeQuantity = (value: number) => setCardQuantities(current => ({ ...current, [product.id]: Math.max(1, Math.min(maxQuantity, value)) }))
                 return <article className="product-card" key={product.id}>
                   <div className="product-image"><a className="product-card-image-link" href={`/products/${product.id}`} aria-label={`View ${product.name}`}><img src={productImageUrl(gallery[imageIndex])} alt={`${product.name}, image ${imageIndex + 1} of ${gallery.length}`} loading="lazy" /></a>{product.discount && <span className="discount-badge">{product.discount}</span>}<button className={wishlist.has(product.id) ? 'wishlist-button saved' : 'wishlist-button'} onClick={() => toggleWishlist(product.id)} aria-label={`${wishlist.has(product.id) ? 'Remove from' : 'Add to'} wishlist: ${product.name}`}><Icon name="heart" size={19} /></button>{gallery.length > 1 && <div className="product-gallery-navigation"><button type="button" onClick={() => moveImage(imageIndex - 1)} aria-label={`Previous ${product.name} image`}>‹</button><div>{gallery.map((_, index) => <button type="button" key={index} className={imageIndex === index ? 'selected' : ''} onClick={() => moveImage(index)} aria-label={`Show ${product.name} image ${index + 1}`} aria-pressed={imageIndex === index}/>)}</div><button type="button" onClick={() => moveImage(imageIndex + 1)} aria-label={`Next ${product.name} image`}>›</button></div>}</div>
-                  <div className="product-information"><div><p className="product-category">{product.category}</p><h3><a className="product-detail-link" href={`/products/${product.id}`}>{product.name}</a></h3><p className="product-description">{product.description}</p><div className="rating"><span>★</span><strong>{product.rating}</strong><small>({product.reviews})</small></div></div><div className="product-price"><strong>{formatINR(product.price)}</strong><del>{formatINR(product.oldPrice)}</del></div></div>
-                  <div className="card-quantity" role="group" aria-label={`Quantity for ${product.name}`}>
+                  <div className="product-information"><div><p className="product-category">{product.category}</p><h3><a className="product-detail-link" href={`/products/${product.id}`}>{product.name}</a></h3><p className="product-description">{product.description}</p><ProductRating id={product.id} rating={product.rating} reviews={product.reviews} /></div><div className="product-price"><strong>{formatINR(product.price)}</strong><del>{formatINR(product.oldPrice)}</del></div></div>
+                  <button className="quick-view-trigger" type="button" onClick={() => setQuickView(product)} aria-label={`Quick view ${product.name}`}><span aria-hidden="true">◎</span> Quick View</button>
+                  {expandedCardQuantities.has(product.id) && <div className="card-quantity" role="group" aria-label={`Quantity to add for ${product.name}`}>
                     <button type="button" aria-label={`Decrease quantity of ${product.name}`} disabled={quantity <= 1 || addingProducts.has(product.id)} onClick={() => changeQuantity(quantity - 1)}>−</button>
                     <span aria-live="polite">{maxQuantity ? quantity : 0}</span>
                     <button type="button" aria-label={`Increase quantity of ${product.name}`} disabled={quantity >= maxQuantity || addingProducts.has(product.id)} onClick={() => changeQuantity(quantity + 1)}>+</button>
-                  </div>
-                  <button className="add-to-cart" disabled={!maxQuantity || addingProducts.has(product.id)} onClick={() => void addToCart(product.id, product.name, quantity)}><Icon name="cart" size={16} /> {addingProducts.has(product.id) ? 'Adding…' : maxQuantity ? 'Add to Cart' : 'Unavailable'}</button>
+                  </div>}
+                  <button className="add-to-cart" disabled={!maxQuantity || addingProducts.has(product.id)} onClick={() => void addToCart(product.id, product.name, quantity).then(saved => { if (saved) setExpandedCardQuantities(current => new Set(current).add(product.id)) })}><Icon name="cart" size={16} /> {addingProducts.has(product.id) ? 'Adding…' : maxQuantity ? 'Add to Cart' : 'Unavailable'}</button>
                 </article>
               })}
               {!catalogLoading && !catalogError && visibleProducts.length === 0 && <div className="empty-results"><strong>{wishlistView ? 'Your wishlist is empty.' : 'No products found.'}</strong><span>Try a different search or adjust your filters.</span><button onClick={() => { clearSearch(); setMinPrice(''); setMaxPrice(''); setAvailability('all'); setDiscountedOnly(false); setDiscountThreshold(''); setActiveCategory('All products'); setWishlistView(false); setShowAllProducts(false); setPage(1) }}>Clear search and filters</button></div>}
             </div>
           </div>
-          {!catalogLoading && !catalogError && !wishlistView && resultCount > pageSize && <nav className="discovery-pagination" aria-label="Product pages"><button type="button" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1}>Previous</button><span>Page {page} of {totalPages}</span><button type="button" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages}>Next</button></nav>}
+          {!catalogLoading && !catalogError && !wishlistView && resultCount > pageSize && <nav className="discovery-pagination" aria-label="Product pages">
+            {!showEntireCatalog && <><button type="button" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1}>Previous</button><span>Page {page} of {totalPages}</span><button type="button" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages}>Next</button></>}
+            <button type="button" onClick={() => { setShowEntireCatalog(value => !value); setPage(1); setShowAllProducts(true) }}>{showEntireCatalog ? 'Show pages' : 'Show entire catalog'}</button>
+          </nav>}
             </div>
           </div>
         </section>
 
         <section className="wide-promo page-container"><a href="#shop" aria-label="Shop deals: up to 60 percent off"><img src="/nxt-design/promo-60.png" alt="Big Savings, Bigger Smiles. Up to 60% off on fashion, electronics and more. Shop Deals." loading="lazy" /></a></section>
 
-        <section className="brand-strip page-container" aria-label="Top brands"><img src="/nxt-design/brand-strip.png" alt="Shop from top brands including Samsung, Nike, Adidas, Apple, boAt, and Puma." loading="lazy" /></section>
+        <section className="brand-strip page-container" aria-label="Top brands">
+          <h2>Explore Brands</h2>
+          <div className="brand-marquee"><div className="brand-track">
+            {[0, 1].map(copy => <div className="brand-group" key={copy} aria-hidden={copy === 1 || undefined}>
+              {featuredBrands.map(brand => <a key={brand} aria-label={`Visit ${brand} website`} tabIndex={copy ? -1 : undefined} href={brandWebsites[brand]}>
+                <img src={`https://cdn.simpleicons.org/${brandLogos[brand]}/17243E`} alt="" loading="lazy" onError={event => { event.currentTarget.style.display = 'none'; event.currentTarget.nextElementSibling?.removeAttribute('hidden') }} />
+                <span hidden>{brand}</span>
+              </a>)}
+            </div>)}
+          </div></div>
+        </section>
       </main>
 
       <footer className="site-footer" id="footer">
         <div className="footer-main page-container">
           <div className="footer-brand">
-            <a className="footer-logo" href="#top"><img src={brandMark} alt="" /><span><strong><b>NxT</b> Mall</strong><small>Shop Smarter. Live Better.</small></span></a>
+            <a className="footer-logo" href="/"><img src={brandMark} alt="" /><span><strong><b>NxT</b> Mall</strong><small>Shop Smarter. Live Better.</small></span></a>
             <p>Everything You Need, All in One Place.</p>
             <div className="footer-newsletter" id="footer-newsletter"><strong>Stay in the loop</strong><p>Get the latest updates and offers.</p>{subscribed ? <div className="subscribe-success" role="status">Thanks for subscribing!</div> : <form onSubmit={(event) => void subscribe(event)}><input name="email" type="email" required aria-label="Email address" placeholder="Your email address" /><button aria-label="Subscribe"><Icon name="arrow" size={18} /></button></form>}</div>
           </div>
@@ -769,6 +829,19 @@ function Storefront() {
         <div className="footer-bottom page-container"><span>© 2026 NxT Mall. All rights reserved.</span><button type="button" className="footer-top" onClick={() => document.getElementById('top')?.scrollIntoView({ behavior: 'smooth' })}><span aria-hidden="true">↑</span> Back to top</button></div>
       </footer>
 
+      {quickView && <dialog ref={quickViewRef} className="quick-view-dialog" aria-labelledby="quick-view-title" onCancel={() => setQuickView(null)} onClick={event => { if (event.target === event.currentTarget) setQuickView(null) }}>
+        <div className="quick-view-content">
+          <button className="quick-view-close" type="button" onClick={() => setQuickView(null)} aria-label="Close quick view">×</button>
+          <div className="quick-view-image"><img src={productImageUrl(quickView.image)} alt={quickView.name}/></div>
+          <div className="quick-view-copy"><p className="product-category">{quickView.category}</p><h2 id="quick-view-title">{quickView.name}</h2>
+            <ProductRating id={quickView.id} rating={quickView.rating} reviews={quickView.reviews} />
+            <div className="product-detail-prices"><strong>{formatINR(quickView.price)}</strong>{quickView.oldPrice > quickView.price && <del>{formatINR(quickView.oldPrice)}</del>}{quickView.discount && <span>{quickView.discount}</span>}</div>
+            <p className="product-detail-description">{quickView.description}</p>
+            <button className="quick-view-primary" type="button" disabled={quickView.stock < 1 || addingProducts.has(quickView.id)} onClick={() => { void addToCart(quickView.id, quickView.name, 1); setQuickView(null) }}><Icon name="cart" size={18}/> {quickView.stock < 1 ? 'Out of stock' : 'Add to Cart'}</button>
+            <div className="quick-view-actions"><button type="button" onClick={() => void toggleWishlist(quickView.id)} aria-pressed={wishlist.has(quickView.id)}><Icon name="heart" size={17}/> {wishlist.has(quickView.id) ? 'Saved' : 'Wishlist'}</button><a href={`/products/${quickView.id}`}>Full details</a></div>
+          </div>
+        </div>
+      </dialog>}
       {cartNotice && <div className={`cart-toast ${cartNotice.error ? 'error' : ''}`} role={cartNotice.error ? 'alert' : 'status'}><span>{cartNotice.message}</span>{!cartNotice.error && <button type="button" onClick={() => { setCartNotice(null); setCartOpen(true) }}>View cart</button>}<button type="button" aria-label="Dismiss notification" onClick={() => setCartNotice(null)}>×</button></div>}
       {cartOpen && <div className="overlay" role="presentation" onClick={() => setCartOpen(false)}><aside className="cart-drawer" role="dialog" aria-modal="true" aria-label="Your shopping cart" onClick={(event) => event.stopPropagation()}><div className="drawer-heading"><div><span className="eyebrow">YOUR BAG</span><h2>Shopping Cart <small>({cartCount})</small></h2></div><button className="drawer-close" onClick={() => setCartOpen(false)} aria-label="Close cart"><Icon name="close" /></button></div>{cartCount === 0 ? <div className="cart-empty"><span className="empty-cart-icon"><Icon name="cart" size={28} /></span><strong>Your cart is empty</strong><p>Find something lovely for your everyday.</p><button className="drawer-shop" onClick={() => { setCartOpen(false); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }}>Continue Shopping <Icon name="arrow" size={16} /></button></div> : <div className="cart-filled">{cart.map(({ product, quantity }) => <div className="cart-feedback" key={product.id}><span>{product.name} × {quantity}</span><strong>{formatINR(product.price * quantity)}</strong><button onClick={() => void removeFromCart(product.id)} aria-label={`Remove ${product.name} from cart`}>Remove</button></div>)}<div className="cart-total"><span>Subtotal</span><strong>{formatINR(cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0))}</strong></div><a className="drawer-shop" href="/checkout">Proceed to checkout <Icon name="arrow" size={16} /></a><button className="cart-continue" onClick={() => setCartOpen(false)}>Continue Shopping</button></div>}<div className="drawer-note"><Icon name="shield" size={16} /> Secure checkout with trusted payment methods</div></aside></div>}
     </div>
