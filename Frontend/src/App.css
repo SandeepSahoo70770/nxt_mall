@@ -13,6 +13,12 @@ html{scroll-padding-top:var(--store-header-height,150px)}
 .site-header .header-search{display:flex;visibility:visible;opacity:1;max-width:560px;height:40px;background:#f1f3f7;border-color:#94a3b8;color:#64748b}
 .site-header .header-search button[type=submit]{height:32px;padding-inline:19px}
 .site-header .header-search input::placeholder{color:#596579;opacity:1}
+.popular-searches{position:absolute;z-index:40;top:calc(100% + 8px);left:0;right:0;padding:17px;background:#fff;border:1px solid var(--line);border-radius:16px;box-shadow:0 10px 28px #18233a20;color:var(--ink)}
+.popular-searches strong{display:block;margin-bottom:10px;font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.popular-searches>div{display:flex;flex-wrap:wrap;gap:8px}
+.site-header .popular-searches button{display:inline-flex;align-items:center;gap:6px;height:auto;min-height:34px;padding:6px 12px;border:0;border-radius:20px;background:#f1eaff;color:#5925a6;font-size:12px;font-weight:500;cursor:pointer}
+.site-header .popular-searches button:hover{background:#e5d8ff;color:#4c1d95}
+.popular-searches button:focus-visible{outline:2px solid var(--purple);outline-offset:2px}
 .site-header .header-search:focus-within{border-color:var(--purple);box-shadow:0 0 0 3px #7c3aed20}
 .filter-sidebar{top:calc(var(--store-header-height,150px) + 14px)}
 @media(max-width:760px){.site-header .category-nav.open{max-height:45dvh;overflow-y:auto}.filter-sidebar.is-open{top:0}.site-header .header-search{max-width:none;height:36px}.site-header .header-search button[type=submit]{height:28px;padding-inline:14px}}

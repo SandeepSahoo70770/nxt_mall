@@ -13,6 +13,7 @@ from typing import Generator
 from typing import Annotated
 from uuid import uuid4
 from urllib.parse import urlsplit
+from app.product_search import search_conditions
 
 from dotenv import load_dotenv
 import jwt
@@ -875,9 +876,11 @@ def list_products(
         stmt = stmt.where(Category.name == category)
     if ids is not None:
         stmt = stmt.where(Product.id.in_(ids)) if ids else stmt.where(Product.id == -1)
+    relevance = None
     if q:
-        pattern = f"%{q.strip()}%"
-        stmt = stmt.where(or_(Product.name.ilike(pattern), Category.name.ilike(pattern)))
+        condition, relevance = search_conditions(q, Product, Category)
+        if condition is not None:
+            stmt = stmt.where(condition)
     if min_price is not None:
         stmt = stmt.where(Product.price >= min_price)
     if max_price is not None:
@@ -904,7 +907,7 @@ def list_products(
     elif sort == "newest":
         stmt = stmt.order_by(Product.id.desc())
     else:
-        stmt = stmt.order_by(Product.id.asc())
+        stmt = stmt.order_by(*([relevance.asc()] if relevance is not None else []), Product.id.asc())
     response.headers["X-Total-Count"] = str(total)
     response.headers["Access-Control-Expose-Headers"] = "X-Total-Count"
     return [product_json(p) for p in db.scalars(stmt.offset(offset).limit(limit)).all()]
@@ -912,12 +915,14 @@ def list_products(
 
 @app.get("/api/products/suggestions")
 def product_suggestions(q: str = Query(min_length=2, max_length=100), limit: int = Query(default=8, ge=1, le=12), db: Session = Depends(get_db)):
-    pattern = f"%{q.strip()}%"
+    condition, relevance = search_conditions(q, Product, Category)
+    if condition is None:
+        return []
     matches = db.execute(
         select(Product.name, Category.name.label("category"))
         .join(Category)
-        .where(Product.active.is_(True), or_(Product.name.ilike(pattern), Category.name.ilike(pattern)))
-        .order_by(Product.name.asc())
+        .where(Product.active.is_(True), condition)
+        .order_by(relevance.asc(), Product.name.asc())
         .limit(limit * 4)
     ).all()
     suggestions: list[dict[str, str]] = []
@@ -925,7 +930,7 @@ def product_suggestions(q: str = Query(min_length=2, max_length=100), limit: int
     for name, category_name in matches:
         for label, kind in ((name, "product"), (category_name, "category")):
             key = (kind, label.casefold())
-            if q.casefold() in label.casefold() and key not in seen:
+            if key not in seen:
                 seen.add(key)
                 suggestions.append({"label": label, "type": kind})
                 if len(suggestions) == limit:

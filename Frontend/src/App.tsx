@@ -15,6 +15,7 @@ type Product = {
   description: string
   price: number
   oldPrice: number
+  stock: number
   rating: string
   reviews: string
   discount?: string
@@ -24,6 +25,7 @@ type Product = {
 
 type Category = { id: number; name: string; image: string }
 const requestedDepartments = ['Electronics', 'Fashion', 'Home & Kitchen', 'Beauty', 'Grocery', 'Sports', 'Books']
+const popularSearches = ['Smartphone', 'Headphones', 'Kurta', 'Air fryer', 'Running shoes', 'Smartwatch']
 type HeroSlide = { eyebrow: string; lineOne: string; lineTwo: string; highlight: string; description: string; image: string; alt: string }
 type CartLine = { product: Product; quantity: number }
 type ProductSuggestion = { label: string; type: 'product' | 'category' }
@@ -624,11 +626,12 @@ function Storefront() {
             <img src={brandMark} alt="" />
             <span><strong><b>NxT</b> Mall</strong><small>Shop Smarter. Live Better.</small></span>
           </a>
-          <form className="header-search search-shell" onSubmit={submitSearch} role="search">
+          <form className="header-search search-shell" onSubmit={submitSearch} role="search" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setSuggestionsOpen(false) }}>
             <Icon name="search" size={18} />
-            <input aria-label="Search products and categories" aria-expanded={suggestionsOpen && query.trim().length >= 2 && suggestions.length > 0} aria-controls="product-search-suggestions" autoComplete="off" value={query} onFocus={() => setSuggestionsOpen(true)} onKeyDown={(event) => { if (event.key === 'Escape') setSuggestionsOpen(false) }} onChange={(event) => { setQuery(event.target.value); setSuggestions([]); setShowAllProducts(true); setWishlistView(false); setPage(1); setSuggestionsOpen(true) }} placeholder="Search products and categories..." />
+            <input aria-label="Search products and categories" aria-expanded={suggestionsOpen && (!query.trim() || suggestions.length > 0)} aria-controls="product-search-suggestions" autoComplete="off" value={query} onFocus={() => setSuggestionsOpen(true)} onKeyDown={(event) => { if (event.key === 'Escape') setSuggestionsOpen(false) }} onChange={(event) => { setQuery(event.target.value); setSuggestions([]); setShowAllProducts(true); setWishlistView(false); setPage(1); setSuggestionsOpen(true) }} placeholder="Search products and categories..." />
             {query && <button className="search-clear" type="button" onClick={clearSearch} aria-label="Clear search">×</button>}
             <button type="submit">Search <Icon name="search" size={16} /></button>
+            {suggestionsOpen && !query.trim() && <div className="popular-searches" id="product-search-suggestions"><strong>Popular searches</strong><div>{popularSearches.map(term => <button key={term} type="button" onClick={() => { setQuery(term); setDebouncedQuery(term); setShowAllProducts(true); setWishlistView(false); setPage(1); setSuggestionsOpen(false); document.getElementById('shop')?.scrollIntoView({ behavior: 'smooth' }) }}><span aria-hidden="true">↗</span> {term}</button>)}</div></div>}
             {suggestionsOpen && query.trim().length >= 2 && suggestions.length > 0 && <div className="search-suggestions" id="product-search-suggestions" role="listbox" aria-label="Search suggestions">{suggestions.map((suggestion) => <button type="button" role="option" aria-selected="false" key={`${suggestion.type}-${suggestion.label}`} onMouseDown={(event) => event.preventDefault()} onClick={() => { setQuery(suggestion.label); setDebouncedQuery(suggestion.label); setShowAllProducts(true); setWishlistView(false); setPage(1); setSuggestionsOpen(false) }}><span>{suggestion.label}</span><small>{suggestion.type}</small></button>)}</div>}
           </form>
           <div className="header-actions">
